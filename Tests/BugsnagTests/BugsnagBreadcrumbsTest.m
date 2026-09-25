@@ -8,6 +8,7 @@
 
 #import "BSGTestCase.h"
 
+#import "BSGFileLocations.h"
 #import "BSGUtils.h"
 #import "BSG_KSJSONCodec.h"
 #import "Bugsnag.h"
@@ -589,6 +590,184 @@ static void * executeBlock(void *ptr) {
     awaitBreadcrumbSync(self.crumbs);
     NSArray *cachedBredcrumbs = [self.crumbs cachedBreadcrumbs];
     XCTAssertEqual(1, cachedBredcrumbs.count);
+}
+
+- (BugsnagBreadcrumbs *)persistingBreadcrumbsWithMax:(NSUInteger)maxBreadcrumbs {
+    BugsnagConfiguration *config = [[BugsnagConfiguration alloc] initWithApiKey:DUMMY_APIKEY_32CHAR_1];
+    config.enabledErrorTypes.ooms = YES;
+    config.maxBreadcrumbs = maxBreadcrumbs;
+    return [[BugsnagBreadcrumbs alloc] initWithConfiguration:config];
+}
+
+- (void)testPersistentBufferWrapsAround {
+    self.crumbs = [self persistingBreadcrumbsWithMax:3];
+    [self.crumbs removeAllBreadcrumbs];
+    for (int i = 0; i < 1000; i++) {
+        // Vary the sizes so that records wrap at different offsets
+        NSString *padding = [@"" stringByPaddingToLength:(NSUInteger)(i * 37 % 400) withString:@"x" startingAtIndex:0];
+        [self.crumbs addBreadcrumb:WithBlock(^(BugsnagBreadcrumb *crumb) {
+            crumb.message = [NSString stringWithFormat:@"Crumb %d", i];
+            crumb.metadata = @{@"padding": padding};
+        })];
+    }
+    NSArray<BugsnagBreadcrumb *> *breadcrumbs = [self.crumbs cachedBreadcrumbs];
+    XCTAssertEqual(breadcrumbs.count, 3);
+    XCTAssertEqualObjects(breadcrumbs[0].message, @"Crumb 997");
+    XCTAssertEqualObjects(breadcrumbs[1].message, @"Crumb 998");
+    XCTAssertEqualObjects(breadcrumbs[2].message, @"Crumb 999");
+}
+
+- (void)testPersistentBufferEvictsOldestWhenFull {
+    self.crumbs = [self persistingBreadcrumbsWithMax:100];
+    [self.crumbs removeAllBreadcrumbs];
+    NSString *padding = [@"" stringByPaddingToLength:4000 withString:@"x" startingAtIndex:0];
+    for (int i = 0; i < 100; i++) {
+        [self.crumbs addBreadcrumb:WithBlock(^(BugsnagBreadcrumb *crumb) {
+            crumb.message = [NSString stringWithFormat:@"Crumb %d", i];
+            crumb.metadata = @{@"padding": padding};
+        })];
+    }
+    // All breadcrumbs are kept in memory, but fewer fit in the persisted buffer
+    XCTAssertEqual(self.crumbs.breadcrumbs.count, 100);
+    NSArray<BugsnagBreadcrumb *> *breadcrumbs = [self.crumbs cachedBreadcrumbs];
+    XCTAssertGreaterThan(breadcrumbs.count, 0);
+    XCTAssertLessThan(breadcrumbs.count, 100);
+    int first = 100 - (int)breadcrumbs.count;
+    for (int i = 0; i < (int)breadcrumbs.count; i++) {
+        XCTAssertEqualObjects(breadcrumbs[(NSUInteger)i].message, ([NSString stringWithFormat:@"Crumb %d", first + i]));
+    }
+}
+
+- (void)testPersistentBufferSkipsOversizedBreadcrumb {
+    self.crumbs = [self persistingBreadcrumbsWithMax:3];
+    [self.crumbs removeAllBreadcrumbs];
+    [self.crumbs addBreadcrumb:WithMessage(@"Small")];
+    [self.crumbs addBreadcrumb:WithBlock(^(BugsnagBreadcrumb *crumb) {
+        crumb.message = @"Huge";
+        crumb.metadata = @{@"padding": [@"" stringByPaddingToLength:1024 * 1024 withString:@"x" startingAtIndex:0]};
+    })];
+    XCTAssertEqual(self.crumbs.breadcrumbs.count, 2);
+    NSArray<BugsnagBreadcrumb *> *breadcrumbs = [self.crumbs cachedBreadcrumbs];
+    XCTAssertEqual(breadcrumbs.count, 1);
+    XCTAssertEqualObjects(breadcrumbs[0].message, @"Small");
+}
+
+- (void)testPersistentBufferSurvivesRelaunch {
+    BugsnagBreadcrumbs *previousLaunch = [self persistingBreadcrumbsWithMax:100];
+    [previousLaunch removeAllBreadcrumbs];
+    [previousLaunch addBreadcrumb:WithMessage(@"Before OOM 1")];
+    [previousLaunch addBreadcrumb:WithMessage(@"Before OOM 2")];
+
+    self.crumbs = [self persistingBreadcrumbsWithMax:100];
+    NSArray<BugsnagBreadcrumb *> *breadcrumbs = [self.crumbs cachedBreadcrumbs];
+    XCTAssertEqual(breadcrumbs.count, 2);
+    XCTAssertEqualObjects(breadcrumbs[0].message, @"Before OOM 1");
+    XCTAssertEqualObjects(breadcrumbs[1].message, @"Before OOM 2");
+
+    [self.crumbs removeAllBreadcrumbs];
+    XCTAssertEqual([self.crumbs cachedBreadcrumbs].count, 0);
+}
+
+- (void)testPersistentBufferKeepsNewestWhenMaxBreadcrumbsDecreases {
+    BugsnagBreadcrumbs *previousLaunch = [self persistingBreadcrumbsWithMax:100];
+    [previousLaunch removeAllBreadcrumbs];
+    for (int i = 0; i < 10; i++) {
+        [previousLaunch addBreadcrumb:WithMessage([NSString stringWithFormat:@"Crumb %d", i])];
+    }
+
+    self.crumbs = [self persistingBreadcrumbsWithMax:3];
+    NSArray<BugsnagBreadcrumb *> *breadcrumbs = [self.crumbs cachedBreadcrumbs];
+    XCTAssertEqual(breadcrumbs.count, 3);
+    XCTAssertEqualObjects(breadcrumbs[0].message, @"Crumb 7");
+    XCTAssertEqualObjects(breadcrumbs[1].message, @"Crumb 8");
+    XCTAssertEqualObjects(breadcrumbs[2].message, @"Crumb 9");
+}
+
+- (void)testLegacyBreadcrumbFilesAreImportedAndRemoved {
+    BugsnagBreadcrumbs *previousLaunch = [self persistingBreadcrumbsWithMax:100];
+    [previousLaunch removeAllBreadcrumbs];
+    awaitBreadcrumbSync(previousLaunch);
+
+    NSString *directory = [BSGFileLocations current].breadcrumbs;
+    for (int i = 0; i < 3; i++) {
+        BugsnagBreadcrumb *crumb = WithMessage([NSString stringWithFormat:@"Legacy %d", i]);
+        NSData *data = [NSJSONSerialization dataWithJSONObject:[crumb objectValue] options:0 error:nil];
+        NSString *file = [directory stringByAppendingPathComponent:[NSString stringWithFormat:@"%d.json", i]];
+        XCTAssertTrue([data writeToFile:file atomically:NO]);
+    }
+
+    self.crumbs = [self persistingBreadcrumbsWithMax:100];
+    NSArray<BugsnagBreadcrumb *> *breadcrumbs = [self.crumbs cachedBreadcrumbs];
+    XCTAssertEqual(breadcrumbs.count, 3);
+    XCTAssertEqualObjects(breadcrumbs[0].message, @"Legacy 0");
+    XCTAssertEqualObjects(breadcrumbs[1].message, @"Legacy 1");
+    XCTAssertEqualObjects(breadcrumbs[2].message, @"Legacy 2");
+
+    [self.crumbs removeAllBreadcrumbs];
+    awaitBreadcrumbSync(self.crumbs);
+    NSArray<NSString *> *files = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:directory error:nil];
+    XCTAssertEqualObjects(files, @[@"breadcrumbs.bin"]);
+}
+
+- (void)testPersistentBufferMatchesMemoryUnderRandomSizes {
+    self.crumbs = [self persistingBreadcrumbsWithMax:25];
+    [self.crumbs removeAllBreadcrumbs];
+    srand48(42);
+    for (int i = 0; i < 5000; i++) {
+        NSUInteger length = (NSUInteger)(drand48() * drand48() * 3000);
+        NSString *padding = [@"" stringByPaddingToLength:length withString:@"x" startingAtIndex:0];
+        [self.crumbs addBreadcrumb:WithBlock(^(BugsnagBreadcrumb *crumb) {
+            crumb.message = [NSString stringWithFormat:@"Crumb %d", i];
+            crumb.metadata = @{@"padding": padding};
+        })];
+        if (i % 97 == 0) {
+            // The persisted breadcrumbs must always be the newest in-memory breadcrumbs
+            NSArray<NSString *> *memory = [self.crumbs.breadcrumbs valueForKey:@"message"];
+            NSArray<NSString *> *persisted = [[self.crumbs cachedBreadcrumbs] valueForKey:@"message"];
+            XCTAssertGreaterThan(persisted.count, 0);
+            XCTAssertEqualObjects(persisted, [memory subarrayWithRange:NSMakeRange(memory.count - persisted.count, persisted.count)]);
+        }
+    }
+}
+
+- (void)testPersistedBreadcrumbsAreRemovedWhenNotPersisting {
+    BugsnagBreadcrumbs *firstLaunch = [self persistingBreadcrumbsWithMax:100];
+    [firstLaunch removeAllBreadcrumbs];
+    [firstLaunch addBreadcrumb:WithMessage(@"First launch")];
+    
+    // A launch with OOM and thermal kill detection disabled
+    BugsnagConfiguration *config = [[BugsnagConfiguration alloc] initWithApiKey:DUMMY_APIKEY_32CHAR_1];
+    config.enabledErrorTypes.ooms = NO;
+    config.enabledErrorTypes.thermalKills = NO;
+    BugsnagBreadcrumbs *secondLaunch = [[BugsnagBreadcrumbs alloc] initWithConfiguration:config];
+    [secondLaunch removeAllBreadcrumbs];
+    awaitBreadcrumbSync(secondLaunch);
+    
+    // Breadcrumbs from the first launch must not be reported with an OOM of the second launch
+    self.crumbs = [self persistingBreadcrumbsWithMax:100];
+    XCTAssertEqual([self.crumbs cachedBreadcrumbs].count, 0);
+}
+
+- (void)testPersistedBreadcrumbsDoNotDependOnCount {
+    NSString *path = [[BSGFileLocations current].breadcrumbs stringByAppendingPathComponent:@"breadcrumbs.bin"];
+    // The count is updated after the positions, so it may be wrong if the process was killed in between.
+    for (NSNumber *count in @[@0, @1000]) {
+        BugsnagBreadcrumbs *previousLaunch = [self persistingBreadcrumbsWithMax:100];
+        [previousLaunch removeAllBreadcrumbs];
+        [previousLaunch addBreadcrumb:WithMessage(@"Crumb 1")];
+        [previousLaunch addBreadcrumb:WithMessage(@"Crumb 2")];
+        
+        NSFileHandle *file = [NSFileHandle fileHandleForUpdatingAtPath:path];
+        uint32_t value = count.unsignedIntValue;
+        [file seekToFileOffset:12]; // magic, version, capacity, count
+        [file writeData:[NSData dataWithBytes:&value length:sizeof(value)]];
+        [file closeFile];
+        
+        self.crumbs = [self persistingBreadcrumbsWithMax:100];
+        NSArray<BugsnagBreadcrumb *> *breadcrumbs = [self.crumbs cachedBreadcrumbs];
+        XCTAssertEqual(breadcrumbs.count, 2, @"count = %@", count);
+        XCTAssertEqualObjects(breadcrumbs.lastObject.message, @"Crumb 2", @"count = %@", count);
+    }
 }
 
 - (void)testShouldNotCacheBreadcrumbsIfOOMsAndThermalKillsAreNotSupported {
