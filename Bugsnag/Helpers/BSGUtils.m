@@ -67,7 +67,7 @@ static BOOL BSGCreateFile(NSString *path) {
     return NO;
 }
 
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 // Replaceable so unit tests can stand in for the file system: NSFileProtectionComplete can only be set while the device
 // (or the Mac's console) is unlocked, and the simulator ignores the class given at creation. Atomic, because a test
 // replaces them while other threads (e.g. BSGCrashSentry setting up its directory) may call them.

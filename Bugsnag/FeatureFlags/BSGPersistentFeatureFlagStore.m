@@ -105,7 +105,7 @@ static const NSTimeInterval BSGFeatureFlagMaximumRetryInterval = 60 * 60;
 static NSString * const BSGFeatureFlagFileName = @"featureflag.bin";
 static NSString * const BSGFeatureFlagLockFileName = @"featureflag.lock";
 
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 // flock(), unless a unit test replaces it (see BSGSetFeatureFlagLockFunction)
 static BSGFeatureFlagLockFunction bsg_featureFlagLockFunction = flock;
 
@@ -1181,7 +1181,7 @@ typedef NS_ENUM(NSInteger, BSGFeatureFlagFileState) {
             }
         }
     };
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
     BSGFeatureFlagRetryScheduler scheduler = self.retryScheduler;
     if (scheduler) {
         scheduler(delay, retry);

@@ -75,7 +75,7 @@ NSString *_Nullable BSGProtectionClassForNewFileInDirectory(NSString *directory)
 /// later be opened with BSGOpenFileWithoutFollowingLinks.
 int BSGCreateFileWithoutCompleteProtection(NSString *path, int flags);
 
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 /// The functions used to read and change a protection class (an NSURLFileProtectionType) and to create a file in
 /// BSGCreateFileWithoutCompleteProtection. Unit tests replace them to simulate what the host cannot, e.g.
 /// NSFileProtectionComplete while the device is locked, or a file that cannot be created while it is locked.

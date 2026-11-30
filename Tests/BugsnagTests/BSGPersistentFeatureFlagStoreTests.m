@@ -130,7 +130,7 @@ static NSArray<NSArray *> * BSGReopenedFlags(NSString *directory) {
     }
 }
 
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 // retryScheduler is debug-only, so this class and its tests are too
 /// Queues scheduled retries instead of running them, so tests decide when they run. Retries hold their stores weakly.
 @interface BSGManualRetryScheduler : NSObject
@@ -1270,7 +1270,7 @@ static NSArray * FlagsToArray(NSArray<BugsnagFeatureFlag *> *flags) {
 
 #pragma mark Retrying
 
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 - (void)testFailedWriteIsRetriedAfterTheRetryInterval {
     // As at Bugsnag start: flags set only then must be saved by the retry, since nothing changes them later
     BSGFailingPersistentFeatureFlagStore *store = [[BSGFailingPersistentFeatureFlagStore alloc] initWithStorageDirectory:self.directory];
@@ -1312,7 +1312,7 @@ static NSArray * FlagsToArray(NSArray<BugsnagFeatureFlag *> *flags) {
     XCTAssertEqualObjects([self reopenedFlags], (@[@[@"a", @"1"]]));
 }
 
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 - (void)testFailedRetryIsRetriedAgain {
     BSGFailingPersistentFeatureFlagStore *store = [[BSGFailingPersistentFeatureFlagStore alloc] initWithStorageDirectory:self.directory];
     BSGManualRetryScheduler *scheduler = [BSGManualRetryScheduler new];
@@ -1879,7 +1879,7 @@ static NSArray * FlagsToArray(NSArray<BugsnagFeatureFlag *> *flags) {
     XCTAssertEqualObjects([self reopenedFlags], (@[@[@"large", large], @[@"b", NSNull.null], @[@"c", NSNull.null]]));
 }
 
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 - (void)testFileThatCannotBeOpenedIsKeptAndRetried {
     XCTSkipIf(geteuid() == 0, @"File permissions are not enforced for root");
     [[self newStore] addFeatureFlag:@"previous-launch" withVariant:@"1"];
@@ -2194,7 +2194,7 @@ static void BSGGrowStore(BSGPersistentFeatureFlagStore *store, NSString *prefix,
 
 #pragma mark Write errors
 
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 - (void)testAppendFailureEmptiesTheLogAndIsRetried {
     BSGPersistentFeatureFlagStore *store = [self newStore];
     BSGManualRetryScheduler *scheduler = [BSGManualRetryScheduler new];
@@ -2389,7 +2389,7 @@ static void BSGGrowStore(BSGPersistentFeatureFlagStore *store, NSString *prefix,
     XCTAssertEqualObjects([self reopenedFlags], (@[@[@"b", NSNull.null]]));
 }
 
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 - (void)testHeaderWriteFailureAfterTheRecordsWereWritten {
     BSGHeaderFailingPersistentFeatureFlagStore *store =
     [[BSGHeaderFailingPersistentFeatureFlagStore alloc] initWithStorageDirectory:self.directory];
@@ -2565,7 +2565,7 @@ static void BSGGrowStore(BSGPersistentFeatureFlagStore *store, NSString *prefix,
 #pragma mark Growing the file while the device is locked
 
 // Calls to SimulatedLockedCreateFile for the test's directory
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 static NSUInteger gLockedCreateFileCount;
 static BSGFileProtectionFunctions gUnlockedFunctions;
 
@@ -2605,7 +2605,7 @@ static BOOL SimulatedLockedCreateFile(NSString *path) {
     return [files filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"self ENDSWITH '.tmp'"]];
 }
 
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 - (void)testGrowthWhileTheDeviceIsLockedEmptiesTheLogAndIsRetried {
     BSGCountingPersistentFeatureFlagStore *store = [[BSGCountingPersistentFeatureFlagStore alloc] initWithStorageDirectory:self.directory];
     BSGManualRetryScheduler *scheduler = [BSGManualRetryScheduler new];
@@ -2813,7 +2813,7 @@ static BOOL SimulatedLockedCreateFile(NSString *path) {
 @end
 
 // SimulatedLockFailure's error and call count
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 static int gLockErrno;
 static NSUInteger gLockCallCount;
 
@@ -2847,7 +2847,7 @@ static int CountingLock(int fd, int operation) {
 }
 
 - (void)tearDown {
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
     BSGSetFeatureFlagLockFunction(NULL);
 #endif
     gTestDirectory = nil;
@@ -2860,7 +2860,7 @@ static int CountingLock(int fd, int operation) {
     return [self.directory stringByAppendingPathComponent:@"featureflag.bin"];
 }
 
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 /// Makes flock() fail with `error` for featureflag.lock.
 - (void)simulateLockFailure:(int)error {
     gLockErrno = error;
@@ -2977,7 +2977,7 @@ static NSArray * BSGFlagsArray(NSArray<BugsnagFeatureFlag *> *flags) {
 
 #pragma mark Missing directory
 
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 - (void)testMissingDirectoryIsCreatedWhenTheLockIsTaken {
     // The directory can be removed while the app runs, which won't clear by itself, so the store recreates it rather
     // than retrying.
@@ -3022,7 +3022,7 @@ static NSArray * BSGFlagsArray(NSArray<BugsnagFeatureFlag *> *flags) {
 
 #pragma mark Backoff
 
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 - (void)testRetryDelayDoublesUpToTheMaximum {
     BSGFailingPersistentFeatureFlagStore *store = [[BSGFailingPersistentFeatureFlagStore alloc] initWithStorageDirectory:self.directory];
     BSGManualRetryScheduler *scheduler = [BSGManualRetryScheduler new];
@@ -3139,7 +3139,7 @@ static NSArray * BSGFlagsArray(NSArray<BugsnagFeatureFlag *> *flags) {
     XCTAssertEqualObjects([self reopenedFlags], (@[@[@"legacy", @"1"], @[@"b", @"2"]]));
 }
 
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 - (void)testJSONFileThatCouldNotBeDeletedIsDeletedByARetry {
     dispatch_block_t allowDeletion = [self writeUndeletableLegacyFlag:@"legacy" variant:@"1"];
     BSGFailingPersistentFeatureFlagStore *store = [[BSGFailingPersistentFeatureFlagStore alloc] initWithStorageDirectory:self.directory];
@@ -3204,7 +3204,7 @@ static NSArray * BSGFlagsArray(NSArray<BugsnagFeatureFlag *> *flags) {
 
 #pragma mark Directory at the file's path
 
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 - (void)testNonEmptyDirectoryAtFilePathIsNotRetried {
     XCTAssertTrue([NSFileManager.defaultManager createDirectoryAtPath:self.filePath withIntermediateDirectories:NO attributes:nil error:nil]);
     XCTAssertTrue([NSData.data writeToFile:[self.filePath stringByAppendingPathComponent:@"contents"] atomically:NO]);
@@ -3333,7 +3333,7 @@ static NSArray * BSGFlagsArray(NSArray<BugsnagFeatureFlag *> *flags) {
     XCTAssertEqualObjects([self reopenedFlags], (@[@[@"own", NSNull.null]]));
 }
 
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 - (void)testRetryTimerTakesTheLockOnceItIsReleased {
     BSGPersistentFeatureFlagStore *first = [self newStore];
     [first addFeatureFlag:@"first" withVariant:@"1"];
@@ -3387,7 +3387,7 @@ static NSArray * BSGFlagsArray(NSArray<BugsnagFeatureFlag *> *flags) {
 
 #pragma mark File systems without flock()
 
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 - (void)testFlagsArePersistedWhenTheFileSystemDoesNotSupportLocking {
     for (NSNumber *error in @[@(ENOTSUP), @(EOPNOTSUPP)]) {
         [NSFileManager.defaultManager removeItemAtPath:self.directory error:nil];
@@ -3515,7 +3515,7 @@ static NSArray * BSGFlagsArray(NSArray<BugsnagFeatureFlag *> *flags) {
 
 #pragma mark Protected data becoming available
 
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 - (void)testProtectedDataBecomingAvailableOnlyActsOnPendingWork {
     // A store whose file is current has nothing to do
     BSGCountingPersistentFeatureFlagStore *store = [[BSGCountingPersistentFeatureFlagStore alloc] initWithStorageDirectory:self.directory];
@@ -3599,7 +3599,7 @@ static NSArray * BSGFlagsArray(NSArray<BugsnagFeatureFlag *> *flags) {
 
 #pragma mark Flags over the size limit
 
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 - (void)testChangesOverTheLimitOnlyCostTheEncoding {
     [self simulateLockFailure:0];
     BSGSetFeatureFlagLockFunction(CountingLock);
@@ -3680,7 +3680,7 @@ static NSArray * BSGFlagsArray(NSArray<BugsnagFeatureFlag *> *flags) {
 #pragma mark featureflag.lock removed while it is created
 
 // LockFileRemovingSetProtection's removal count and the functions it wraps
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 static NSUInteger gLockFileRemovals;
 static BSGFileProtectionFunctions gRealProtectionFunctions;
 #endif
@@ -3689,7 +3689,7 @@ static BOOL IsTestLockFile(NSString *path) {
     return BSGIsInTestDirectory(path) && [path.lastPathComponent isEqualToString:@"featureflag.lock"];
 }
 
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 /// Reports NSFileProtectionComplete for the test's featureflag.lock, so it is reopened after the class change.
 static NSString *_Nullable LockFileIsCompleteGetProtection(NSString *path) {
     if (IsTestLockFile(path)) {
@@ -3746,7 +3746,7 @@ static BOOL LockFileRemovingSetProtection(NSString *path, NSString *protection, 
 
 #pragma mark Protection classes and backup
 
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 static NSUInteger gProtectionCallCount;
 static BSGFileProtectionFunctions gCountedProtectionFunctions;
 
