@@ -12,6 +12,7 @@
 #import "BugsnagApiClient.h"
 #import "BSG_RFC3339DateTool.h"
 #import "BSGJSONSerialization.h"
+#import "BugsnagLogger.h"
 
 static NSString *VersionQueryParam = @"version";
 static NSString *BundleVersionQueryParam = @"bundleVersion";
@@ -197,15 +198,13 @@ static BOOL BSGIsNetworkUnavailableError(NSError *error) {
         if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
             NSHTTPURLResponse *httpResponse = (NSHTTPURLResponse *)response;
             etag = BSGHeaderValue(httpResponse.allHeaderFields, ETagHeader);
-            if (!etag) {
-                etag = request.allHTTPHeaderFields[IfNoneMatchHeader];
-            }
             NSString *cacheControl = BSGHeaderValue(httpResponse.allHeaderFields, CacheControlHeader);
-            
+
             expiryDate = [strongSelf expiryDateFromCacheControl:cacheControl];
             if (httpResponse.statusCode == HTTPStatusCodeNotModified) {
+                // A 304 confirms the config the request named, so without an ETag it keeps that config's tag.
                 completion([BSGRemoteConfigServiceResponse responseWithNewExpiryDate:expiryDate
-                                                                    configurationTag:etag]);
+                                                                    configurationTag:etag ?: request.allHTTPHeaderFields[IfNoneMatchHeader]]);
                 return;
             }
             if (httpResponse.statusCode != HTTPStatusCodeOK) {
@@ -213,6 +212,13 @@ static BOOL BSGIsNetworkUnavailableError(NSError *error) {
                                                                  [strongSelf unexpectedResponseErrorWithStatusCode:httpResponse.statusCode]];
                 errorResponse.retryAfter = [strongSelf parseRetryAfter:BSGHeaderValue(httpResponse.allHeaderFields, RetryAfterHeader)];
                 completion(errorResponse);
+                return;
+            }
+            if (!etag) {
+                // Every 200 must carry an ETag. Without one the config is invalid (even on a refresh, where reusing
+                // the request's tag would label new rules with the old version), so the fetch fails and backs off.
+                bsg_log_debug(@"Remote config response has no ETag; ignoring it");
+                completion([BSGRemoteConfigServiceResponse responseWithError:[strongSelf configNotValidError]]);
                 return;
             }
             if ([data length] == 0) {

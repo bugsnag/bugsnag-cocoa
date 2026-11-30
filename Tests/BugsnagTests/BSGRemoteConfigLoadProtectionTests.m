@@ -1723,4 +1723,50 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeSuccess);
     XCTAssertEqual(response.configuration.discardRules.count, 0);
 }
+- (void)testSuccessWithoutETagIsInvalidOnFirstFetch {
+    BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
+    session.statusCode = 200;
+    session.headers = @{@"Cache-Control": @"max-age=3600"};
+    session.body = [@"{\"discardRules\":[{\"matchType\":\"ALL\"}]}" dataUsingEncoding:NSUTF8StringEncoding];
+    BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:nil];
+    XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeError);
+    XCTAssertNil(response.configuration);
+}
+- (void)testSuccessWithoutETagIsInvalidOnRefresh {
+    // The rules are new, so they must not be labelled with the tag the request sent.
+    BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
+    session.statusCode = 200;
+    session.headers = @{@"Cache-Control": @"max-age=3600"};
+    session.body = [@"{\"discardRules\":[{\"matchType\":\"ALL\"}]}" dataUsingEncoding:NSUTF8StringEncoding];
+    BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:@"\"v1\""];
+    XCTAssertEqualObjects([session.lastRequest valueForHTTPHeaderField:@"If-None-Match"], @"\"v1\"");
+    XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeError);
+    XCTAssertNil(response.configuration);
+}
+- (void)testEmptySuccessBodyWithoutETagIsInvalid {
+    for (NSString *tag in @[[NSNull null], @"\"v1\""]) {
+        BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
+        session.statusCode = 200;
+        session.headers = @{@"Cache-Control": @"max-age=60"};
+        BSGRemoteConfigServiceResponse *response =
+            [self responseForSession:session tag:[tag isKindOfClass:[NSString class]] ? (NSString *)tag : nil];
+        XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeError, @"tag = %@", tag);
+    }
+}
+- (void)testNotModifiedWithoutETagKeepsTheRequestTag {
+    BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
+    session.statusCode = 304;
+    session.headers = @{@"Cache-Control": @"max-age=3600"};
+    BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:@"\"v1\""];
+    XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeNotModified);
+    XCTAssertEqualObjects(response.configurationTag, @"\"v1\"");
+}
+- (void)testNotModifiedUsesItsOwnETagWhenPresent {
+    BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
+    session.statusCode = 304;
+    session.headers = @{@"ETag": @"\"v2\""};
+    BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:@"\"v1\""];
+    XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeNotModified);
+    XCTAssertEqualObjects(response.configurationTag, @"\"v2\"");
+}
 @end
