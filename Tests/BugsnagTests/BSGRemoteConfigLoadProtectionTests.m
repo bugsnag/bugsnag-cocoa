@@ -630,6 +630,70 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     XCTAssertEqual([handler currentConfiguration].discardRules.count, 1);
     XCTAssertEqual(service.requestCount, 2);
 }
+- (void)testMismatched304KeepsRulesThatAreValidInMemoryWhenTheDiskCopyLooksExpired {
+    // A 304 confirmed the config but saving its new expiry failed, so the copy on disk still has the old,
+    // now past, expiry while the in-memory copy is valid and its rules apply. A later refresh gets a 304 for
+    // another version and its retry fails: the rules must be kept, judged by the in-memory copy.
+    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+    store.configuration = [self configFetchedAgo:24 * Hour expiringIn:-Minute];
+    store.shouldFailExpiryUpdate = YES;
+    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
+    BSGRemoteConfigServiceResponse *confirmed = BSGResponseWithType(BSGRemoteConfigServiceResponseTypeNotModified);
+    confirmed.configurationTag = @"v1";
+    confirmed.expiryDate = [NSDate dateWithTimeIntervalSinceNow:30 * Minute];
+    BSGRemoteConfigServiceResponse *mismatched = BSGResponseWithType(BSGRemoteConfigServiceResponseTypeNotModified);
+    mismatched.configurationTag = @"v2";
+    mismatched.expiryDate = [NSDate dateWithTimeIntervalSinceNow:Hour];
+    service.queuedResponses = [@[confirmed, mismatched, BSGResponseWithType(BSGRemoteConfigServiceResponseTypeError)] mutableCopy];
+    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
+
+    // The 304 revalidates the config in memory only; the disk copy keeps its expired date.
+    XCTAssertEqualObjects([handler currentConfiguration].configurationTag, @"v1");
+    XCTAssertEqual(service.requestCount, 1);
+    XCTAssertLessThan([store.configuration.expiryDate timeIntervalSinceNow], 0);
+
+    // The config is in its last hour, so the next error refreshes it and gets the mismatched 304.
+    BSGRemoteConfiguration *current = [handler currentConfiguration];
+    XCTAssertEqual(service.requestCount, 3);
+    XCTAssertEqualObjects(service.requestedTags, (@[@"v1", @"v1", [NSNull null]]));
+    XCTAssertEqualObjects(current.configurationTag, @"v1");
+    XCTAssertEqual(current.discardRules.count, 1);
+    XCTAssertNotNil(store.configuration);
+    XCTAssertEqual(store.fetchState.fetchFailureCount, 1);
+    XCTAssertFalse(store.fetchState.attemptInProgress);
+}
+- (void)testMismatched304KeepsANewConfigWhoseSaveFailedWhenTheDiskCopyIsExpired {
+    // A 200 brought a new config but saving it failed, so the disk still has the older, expired version
+    // while the new one applies in memory. A later refresh gets a 304 for another version and its retry
+    // fails: the new config's rules must be kept, judged by the in-memory copy.
+    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+    store.configuration = [self configFetchedAgo:24 * Hour expiringIn:-Minute];
+    store.shouldFailSave = YES;
+    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
+    BSGRemoteConfigServiceResponse *success = BSGResponseWithType(BSGRemoteConfigServiceResponseTypeSuccess);
+    success.configuration = [BSGRemoteConfiguration configFromJson:@{@"discardRules": @[@{@"matchType": @"ALL"}]}
+                                                              eTag:@"v2"
+                                                        expiryDate:[NSDate dateWithTimeIntervalSinceNow:30 * Minute]];
+    BSGRemoteConfigServiceResponse *mismatched = BSGResponseWithType(BSGRemoteConfigServiceResponseTypeNotModified);
+    mismatched.configurationTag = @"v3";
+    mismatched.expiryDate = [NSDate dateWithTimeIntervalSinceNow:Hour];
+    service.queuedResponses = [@[success, mismatched, BSGResponseWithType(BSGRemoteConfigServiceResponseTypeError)] mutableCopy];
+    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
+
+    BSGRemoteConfiguration *fetched = [handler currentConfiguration];
+    XCTAssertEqualObjects(fetched.configurationTag, @"v2");
+    XCTAssertEqualObjects(store.configuration.configurationTag, @"v1", @"the save failed, so the disk keeps v1");
+    // Put the in-memory config in its last hour so the next error refreshes it.
+    fetched.fetchedAt = [NSDate dateWithTimeIntervalSinceNow:-24 * Hour];
+
+    BSGRemoteConfiguration *current = [handler currentConfiguration];
+    XCTAssertEqual(service.requestCount, 3);
+    XCTAssertEqualObjects(service.requestedTags, (@[@"v1", @"v2", [NSNull null]]));
+    XCTAssertEqualObjects(current.configurationTag, @"v2");
+    XCTAssertEqual(current.discardRules.count, 1);
+    XCTAssertEqual(store.fetchState.fetchFailureCount, 1);
+    XCTAssertFalse(store.fetchState.attemptInProgress);
+}
 - (void)testMismatched304KeepsUnexpiredRulesWhenTheRetryIsAlsoMismatched {
     BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
     store.configuration = [self configFetchedAgo:23.5 * Hour expiringIn:30 * Minute];

@@ -339,7 +339,11 @@ allowsUnconditionalRetry:(BOOL)allowsUnconditionalRetry {
                         // arrives: a successful one replaces it, and if the retry fails its rules keep applying
                         // until they expire, as after any other failed refresh. Its expiry is not extended.
                         bsg_log_debug(@"Unable to revalidate cached remote config: its ETag does not match");
-                        NSDate *cachedExpiryDate = [self.store loadConfiguration].expiryDate;
+                        // The in-memory config is the one whose rules apply. After a failed write the copy on
+                        // disk can be older (an expired expiry, or an older version), so it decides only when
+                        // there is no config in memory.
+                        BSGRemoteConfiguration *cachedConfiguration = self.remoteConfig ?: [self.store loadConfiguration];
+                        NSDate *cachedExpiryDate = cachedConfiguration.expiryDate;
                         if (!cachedExpiryDate || [cachedExpiryDate timeIntervalSinceNow] <= 0) {
                             // An expired config's rules no longer apply, so there is nothing to keep. Drop it so
                             // later attempts send no out-of-date tag and cost one request rather than two.
