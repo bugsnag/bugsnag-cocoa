@@ -381,7 +381,7 @@ static void InitRunContextWithSimulatedProtection(NSString *path, NSString *prot
 #endif
 }
 
-#endif // DEBUG
+#endif // BSG_TEST_HOOKS
 
 #pragma mark Real protection classes
 
