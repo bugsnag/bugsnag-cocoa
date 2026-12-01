@@ -563,12 +563,40 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     service.response = response;
     BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
 
-    // The cached config had already expired, so it is not applied, but it is not deleted either.
+    // The cached config had already expired, so its rules no longer apply and it is dropped.
     XCTAssertNil([handler currentConfiguration]);
     XCTAssertEqual(service.requestCount, 2);
-    XCTAssertEqualObjects(store.configuration.configurationTag, @"cached-etag");
+    XCTAssertNil(store.configuration);
     XCTAssertEqual(store.fetchState.fetchFailureCount, 1);
     XCTAssertNotNil(store.fetchState.nextAllowedFetchAt);
+    XCTAssertFalse(store.fetchState.attemptInProgress);
+}
+- (void)testAttemptAfterAMismatched304ForAnExpiredConfigSendsOneRequest {
+    // The server keeps answering the expired config's tag with a 304 for another version, and the retry
+    // fails. The next attempt after the backoff must not resend the out-of-date tag (and pay for a second
+    // mismatched 304 and retry): it sends one request without a tag.
+    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+    store.configuration = [BSGRemoteConfiguration configFromJson:@{} eTag:@"cached-etag" expiryDate:[NSDate dateWithTimeIntervalSinceNow:-1]];
+    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
+    BSGRemoteConfigServiceResponse *mismatched = BSGResponseWithType(BSGRemoteConfigServiceResponseTypeNotModified);
+    mismatched.configurationTag = @"different-etag";
+    mismatched.expiryDate = [NSDate dateWithTimeIntervalSinceNow:60];
+    service.queuedResponses = [@[mismatched, BSGResponseWithType(BSGRemoteConfigServiceResponseTypeError)] mutableCopy];
+    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
+
+    XCTAssertNil([handler currentConfiguration]);
+    XCTAssertEqual(service.requestCount, 2);
+
+    XCTAssertEqual(store.fetchState.fetchFailureCount, 1);
+
+    // The backoff has passed (the app is launched again after it).
+    [store setFetchStateWithAppVersion:@"1.0" failureCount:1 nextAllowedFetchAt:[NSDate dateWithTimeIntervalSinceNow:-1] attemptInProgress:NO];
+    service.queuedResponses = [@[BSGResponseWithType(BSGRemoteConfigServiceResponseTypeError)] mutableCopy];
+    [[self enabledHandlerWithService:service store:store] currentConfiguration];
+
+    XCTAssertEqual(service.requestCount, 3);
+    XCTAssertEqualObjects(service.requestedTags, (@[@"cached-etag", [NSNull null], [NSNull null]]));
+    XCTAssertEqual(store.fetchState.fetchFailureCount, 2);
     XCTAssertFalse(store.fetchState.attemptInProgress);
 }
 - (void)testMismatched304KeepsUnexpiredRulesWhenTheRetryFails {

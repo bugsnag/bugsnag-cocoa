@@ -333,17 +333,25 @@ allowsUnconditionalRetry:(BOOL)allowsUnconditionalRetry {
                             return;
                         }
                         break;
-                    case BSGRemoteConfigExpiryUpdateResultTagMismatch:
+                    case BSGRemoteConfigExpiryUpdateResultTagMismatch: {
                         // The 304 confirms a different version than the cached one and carries no rules, so
-                        // request a full response once. The cached config is kept until that response arrives:
-                        // a successful one replaces it, and if the retry fails its rules keep applying until
-                        // they expire, as after any other failed refresh. Its expiry is not extended.
+                        // request a full response once. An unexpired cached config is kept until that response
+                        // arrives: a successful one replaces it, and if the retry fails its rules keep applying
+                        // until they expire, as after any other failed refresh. Its expiry is not extended.
                         bsg_log_debug(@"Unable to revalidate cached remote config: its ETag does not match");
+                        NSDate *cachedExpiryDate = [self.store loadConfiguration].expiryDate;
+                        if (!cachedExpiryDate || [cachedExpiryDate timeIntervalSinceNow] <= 0) {
+                            // An expired config's rules no longer apply, so there is nothing to keep. Drop it so
+                            // later attempts send no out-of-date tag and cost one request rather than two.
+                            self.remoteConfig = nil;
+                            [self.store clear];
+                        }
                         if (currentTag && allowsUnconditionalRetry) {
                             [self loadRemoteConfigWithCurrentTag:nil allowsUnconditionalRetry:NO];
                             return;
                         }
                         break;
+                    }
                 }
                 break;
             }
