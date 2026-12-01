@@ -78,7 +78,8 @@ static NSTimeInterval const Hour = 60 * 60;
                                         configuration:(BSGRemoteConfiguration *__autoreleasing *)revalidatedConfiguration {
     *revalidatedConfiguration = nil;
     if (!self.configuration) { return BSGRemoteConfigExpiryUpdateResultMissing; }
-    if (![self.configuration.configurationTag isEqualToString:configurationTag]) { return BSGRemoteConfigExpiryUpdateResultTagMismatch; }
+    // Like the real store: a mismatch only when both tags are known, so a nil tag is not rejected here.
+    if (configurationTag && ![self.configuration.configurationTag isEqualToString:configurationTag]) { return BSGRemoteConfigExpiryUpdateResultTagMismatch; }
     if (self.shouldFailExpiryUpdate) {
         // Like the real store: the stored copy keeps its old expiry, the returned one has the new expiry.
         BSGRemoteConfiguration *revalidated = [BSGRemoteConfiguration configFromJson:[self.configuration toJson]];
@@ -562,12 +563,121 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     service.response = response;
     BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
 
+    // The cached config had already expired, so it is not applied, but it is not deleted either.
     XCTAssertNil([handler currentConfiguration]);
     XCTAssertEqual(service.requestCount, 2);
-    XCTAssertNil(store.configuration);
+    XCTAssertEqualObjects(store.configuration.configurationTag, @"cached-etag");
     XCTAssertEqual(store.fetchState.fetchFailureCount, 1);
     XCTAssertNotNil(store.fetchState.nextAllowedFetchAt);
     XCTAssertFalse(store.fetchState.attemptInProgress);
+}
+- (void)testMismatched304KeepsUnexpiredRulesWhenTheRetryFails {
+    // A refresh in the config's last hour gets a 304 for another version (e.g. from a CDN), and the retry
+    // for the full config fails. The cached rules must keep applying until they expire, as after any
+    // other failed refresh, rather than being deleted before the retry.
+    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+    BSGRemoteConfiguration *cached = [self configFetchedAgo:23.5 * Hour expiringIn:30 * Minute];
+    NSDate *cachedExpiry = cached.expiryDate;
+    store.configuration = cached;
+    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
+    BSGRemoteConfigServiceResponse *notModified = BSGResponseWithType(BSGRemoteConfigServiceResponseTypeNotModified);
+    notModified.configurationTag = @"v2";
+    notModified.expiryDate = [NSDate dateWithTimeIntervalSinceNow:Hour];
+    service.queuedResponses = [@[notModified, BSGResponseWithType(BSGRemoteConfigServiceResponseTypeError)] mutableCopy];
+    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
+
+    BSGRemoteConfiguration *current = [handler currentConfiguration];
+    XCTAssertEqual(service.requestCount, 2);
+    XCTAssertEqualObjects(service.requestedTags, (@[@"v1", [NSNull null]]));
+    XCTAssertEqualObjects(current.configurationTag, @"v1");
+    XCTAssertEqual(current.discardRules.count, 1);
+    XCTAssertEqualObjects(store.configuration.configurationTag, @"v1");
+    // The mismatched 304 did not confirm this config, so its expiry is not extended.
+    XCTAssertEqualObjects(store.configuration.expiryDate, cachedExpiry);
+    XCTAssertEqual(store.fetchState.fetchFailureCount, 1);
+    XCTAssertNotNil(store.fetchState.nextAllowedFetchAt);
+    XCTAssertFalse(store.fetchState.attemptInProgress);
+
+    // The rules still apply, and the cooldown stops another request.
+    XCTAssertEqual([handler currentConfiguration].discardRules.count, 1);
+    XCTAssertEqual(service.requestCount, 2);
+}
+- (void)testMismatched304KeepsUnexpiredRulesWhenTheRetryIsAlsoMismatched {
+    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+    store.configuration = [self configFetchedAgo:23.5 * Hour expiringIn:30 * Minute];
+    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
+    BSGRemoteConfigServiceResponse *notModified = BSGResponseWithType(BSGRemoteConfigServiceResponseTypeNotModified);
+    notModified.configurationTag = @"v2";
+    notModified.expiryDate = [NSDate dateWithTimeIntervalSinceNow:Hour];
+    service.response = notModified;
+    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
+
+    XCTAssertEqual([handler currentConfiguration].discardRules.count, 1);
+    // Only one retry, even though it gets the same mismatched 304.
+    XCTAssertEqual(service.requestCount, 2);
+    XCTAssertEqualObjects(store.configuration.configurationTag, @"v1");
+    XCTAssertEqual(store.fetchState.fetchFailureCount, 1);
+    XCTAssertNotNil(store.fetchState.nextAllowedFetchAt);
+}
+- (void)testMismatched304ThenUntagged304DoesNotExtendTheCachedConfig {
+    // A broken server or CDN answers the refresh with a 304 for another version, then answers the retry
+    // (sent without If-None-Match) with a 304 that has no ETag. That 304 names no version, so it must not
+    // extend the cached rules the server just said are out of date, nor count as a success.
+    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+    store.configuration = [self configFetchedAgo:23.5 * Hour expiringIn:30 * Minute];
+    NSDate *cachedExpiry = store.configuration.expiryDate;
+    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
+    BSGRemoteConfigServiceResponse *mismatched = BSGResponseWithType(BSGRemoteConfigServiceResponseTypeNotModified);
+    mismatched.configurationTag = @"v2";
+    mismatched.expiryDate = [NSDate dateWithTimeIntervalSinceNow:Hour];
+    BSGRemoteConfigServiceResponse *untagged = BSGResponseWithType(BSGRemoteConfigServiceResponseTypeNotModified);
+    untagged.expiryDate = [NSDate dateWithTimeIntervalSinceNow:7 * 24 * Hour];
+    service.queuedResponses = [@[mismatched, untagged] mutableCopy];
+    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
+
+    BSGRemoteConfiguration *current = [handler currentConfiguration];
+    XCTAssertEqual(service.requestCount, 2);
+    XCTAssertEqualObjects(service.requestedTags, (@[@"v1", [NSNull null]]));
+    // The cached rules still apply until their original expiry, which is not extended.
+    XCTAssertEqualObjects(current.configurationTag, @"v1");
+    XCTAssertEqualObjects(store.configuration.expiryDate, cachedExpiry);
+    XCTAssertEqual(store.fetchState.fetchFailureCount, 1);
+    XCTAssertNotNil(store.fetchState.nextAllowedFetchAt);
+    XCTAssertFalse(store.fetchState.attemptInProgress);
+}
+- (void)test304WithoutETagStillConfirmsTheTagTheRequestSent {
+    // Only a 304 that names no version at all is rejected. A normal refresh sends If-None-Match, so a 304
+    // without an ETag confirms the tag that was sent and keeps working as before.
+    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+    store.configuration = [self configFetchedAgo:23.5 * Hour expiringIn:30 * Minute];
+    NSDate *cachedExpiry = store.configuration.expiryDate;
+    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
+    BSGRemoteConfigServiceResponse *untagged = BSGResponseWithType(BSGRemoteConfigServiceResponseTypeNotModified);
+    untagged.expiryDate = [NSDate dateWithTimeIntervalSinceNow:7 * 24 * Hour];
+    service.response = untagged;
+    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
+    [handler currentConfiguration];
+    XCTAssertEqual(service.requestCount, 1);
+    XCTAssertEqual(store.fetchState.fetchFailureCount, 0, @"a 304 to a request that sent a tag confirms that tag");
+    XCTAssertNotEqualObjects(store.configuration.expiryDate, cachedExpiry);
+}
+- (void)testMismatched304IsReplacedByTheRetrysNewConfig {
+    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+    store.configuration = [self configFetchedAgo:23.5 * Hour expiringIn:30 * Minute];
+    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
+    BSGRemoteConfigServiceResponse *notModified = BSGResponseWithType(BSGRemoteConfigServiceResponseTypeNotModified);
+    notModified.configurationTag = @"v2";
+    notModified.expiryDate = [NSDate dateWithTimeIntervalSinceNow:Hour];
+    service.queuedResponses = [@[notModified, [self successResponseWithTag:@"v2"]] mutableCopy];
+    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
+
+    [handler currentConfiguration];
+    XCTAssertEqual(service.requestCount, 2);
+    XCTAssertEqualObjects([handler currentConfiguration].configurationTag, @"v2");
+    XCTAssertEqual([handler currentConfiguration].discardRules.count, 0);
+    XCTAssertEqualObjects(store.configuration.configurationTag, @"v2");
+    XCTAssertEqual(store.fetchState.fetchFailureCount, 0);
+    XCTAssertNil(store.fetchState.nextAllowedFetchAt);
 }
 - (void)test304WithoutCachedConfigDoesNotRetry {
     BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
@@ -1095,6 +1205,112 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     XCTAssertEqual(store.fetchState.fetchFailureCount, 0);
     [self assertCooldownOfStore:store isBetween:5 * Minute and:5 * Minute since:beforeRequest until:[NSDate date]];
 }
+#pragma mark Flaky network
+
+// A flaky network repeats "request sent, network drops, back online, error" many times. These tests run that
+// cycle several times in one process and check what each cycle costs and that no state gets stuck.
+
+- (BSGRemoteConfigServiceResponse *)failureWithoutResponseWithCode:(NSInteger)code {
+    BSGRemoteConfigServiceResponse *response = [self failureWithoutResponse];
+    response.error = [NSError errorWithDomain:NSURLErrorDomain code:code userInfo:nil];
+    return response;
+}
+
+- (void)testFlakyNetworkConnectionDropsAreNeverCountedAsFailures {
+    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
+    service.response = [self failureWithoutResponseWithCode:NSURLErrorNetworkConnectionLost];
+    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
+    handler.networkLossGracePeriod = 0.1;
+    __block BOOL offline = NO;
+    handler.isDeviceOffline = ^{ return offline; };
+
+    for (NSUInteger cycle = 1; cycle <= 5; cycle++) {
+        // Back online: the next error sends a request.
+        offline = NO;
+        [handler currentConfiguration];
+        XCTAssertEqual(service.requestCount, cycle);
+
+        // The network drops while the request is in flight; the system reports it just after the failure.
+        offline = YES;
+        [self waitFor:0.3];
+        XCTAssertEqual(store.fetchState.fetchFailureCount, 0, @"cycle %lu", (unsigned long)cycle);
+        XCTAssertNil(store.fetchState.nextAllowedFetchAt, @"cycle %lu", (unsigned long)cycle);
+        XCTAssertFalse(store.fetchState.attemptInProgress, @"cycle %lu", (unsigned long)cycle);
+        XCTAssertFalse(handler.isLoadingRemoteConfig, @"cycle %lu", (unsigned long)cycle);
+
+        // Errors while offline send nothing.
+        [handler currentConfiguration];
+        [handler currentConfiguration];
+        XCTAssertEqual(service.requestCount, cycle);
+    }
+
+    // Once the network is stable, the next error fetches and applies the config.
+    offline = NO;
+    service.response = [self successResponseWithTag:@"v1"];
+    XCTAssertEqualObjects([handler currentConfiguration].configurationTag, @"v1");
+    XCTAssertEqual(service.requestCount, 6);
+    XCTAssertEqual(store.fetchState.fetchFailureCount, 0);
+}
+
+- (void)testFlakyNetworkTimeoutsWaitFiveMinutesBetweenRequests {
+    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
+    service.response = [self failureWithoutResponseWithCode:NSURLErrorTimedOut];
+    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
+    handler.networkLossGracePeriod = 0.1;
+    __block BOOL offline = NO;
+    handler.isDeviceOffline = ^{ return offline; };
+
+    NSDate *beforeRequest = [NSDate date];
+    [handler currentConfiguration];
+    offline = YES;
+    [self waitFor:0.3];
+    XCTAssertEqual(store.fetchState.fetchFailureCount, 0);
+    [self assertCooldownOfStore:store isBetween:5 * Minute and:5 * Minute since:beforeRequest until:[NSDate date]];
+
+    // The network keeps coming back and dropping, with errors each time it is back: no request is sent
+    // until the 5 minutes have passed, and the failure count is unchanged.
+    for (int cycle = 0; cycle < 5; cycle++) {
+        offline = NO;
+        [handler currentConfiguration];
+        offline = YES;
+        [handler currentConfiguration];
+    }
+    XCTAssertEqual(service.requestCount, 1);
+    XCTAssertEqual(store.fetchState.fetchFailureCount, 0);
+    XCTAssertFalse(store.fetchState.attemptInProgress);
+    XCTAssertFalse(handler.isLoadingRemoteConfig);
+}
+
+- (void)testFlakyNetworkThatIsBackBeforeTheReCheckBacksOff {
+    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
+    service.response = [self failureWithoutResponseWithCode:NSURLErrorNetworkConnectionLost];
+    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
+    handler.networkLossGracePeriod = 0.1;
+    __block BOOL offline = NO;
+    handler.isDeviceOffline = ^{ return offline; };
+
+    // The drop is so short that the device is online again by the re-check, so it counts as a failure.
+    NSDate *beforeRequest = [NSDate date];
+    [handler currentConfiguration];
+    [self waitFor:0.3];
+    XCTAssertEqual(store.fetchState.fetchFailureCount, 1);
+    [self assertCooldownOfStore:store isBetween:7.5 * Minute and:15 * Minute since:beforeRequest until:[NSDate date]];
+
+    // Further drops and reconnects send nothing while the backoff runs.
+    for (int cycle = 0; cycle < 5; cycle++) {
+        offline = YES;
+        [handler currentConfiguration];
+        offline = NO;
+        [handler currentConfiguration];
+    }
+    XCTAssertEqual(service.requestCount, 1);
+    XCTAssertEqual(store.fetchState.fetchFailureCount, 1);
+    XCTAssertFalse(handler.isLoadingRemoteConfig);
+}
+
 - (void)testConnectionLostThatEndsOfflineNeedsNoWait {
     BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
     BSGRemoteConfigServiceResponse *response = [self failureWithoutResponse];

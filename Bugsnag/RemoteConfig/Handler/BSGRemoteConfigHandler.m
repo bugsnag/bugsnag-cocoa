@@ -299,6 +299,13 @@ allowsUnconditionalRetry:(BOOL)allowsUnconditionalRetry {
                 break;
             case BSGRemoteConfigServiceResponseTypeNotModified: {
                 NSString *configurationTag = response.configurationTag ?: currentTag;
+                if (configurationTag == nil) {
+                    // A 304 that names no version (the response has no ETag and the request sent none, as in
+                    // the retry after a mismatched 304) confirms nothing, so it must not extend the cached
+                    // config. Count it as a failure.
+                    bsg_log_debug(@"Remote config 304 names no version; ignoring it");
+                    break;
+                }
                 BSGRemoteConfiguration *revalidatedConfiguration = nil;
                 BSGRemoteConfigExpiryUpdateResult result = [self.store updateExpiryDate:response.expiryDate
                                                                       configurationTag:configurationTag
@@ -316,12 +323,22 @@ allowsUnconditionalRetry:(BOOL)allowsUnconditionalRetry {
                         didSucceed = YES;
                         break;
                     case BSGRemoteConfigExpiryUpdateResultMissing:
-                    case BSGRemoteConfigExpiryUpdateResultTagMismatch:
-                        // The cached config no longer matches the server's validator (or is missing),
-                        // so drop it and immediately request a full response once.
-                        bsg_log_debug(@"Unable to revalidate cached remote config");
+                        // The 304 confirms a config that is no longer cached, so there is nothing to keep:
+                        // drop any leftovers and immediately request a full response once.
+                        bsg_log_debug(@"Unable to revalidate cached remote config: it is missing");
                         self.remoteConfig = nil;
                         [self.store clear];
+                        if (currentTag && allowsUnconditionalRetry) {
+                            [self loadRemoteConfigWithCurrentTag:nil allowsUnconditionalRetry:NO];
+                            return;
+                        }
+                        break;
+                    case BSGRemoteConfigExpiryUpdateResultTagMismatch:
+                        // The 304 confirms a different version than the cached one and carries no rules, so
+                        // request a full response once. The cached config is kept until that response arrives:
+                        // a successful one replaces it, and if the retry fails its rules keep applying until
+                        // they expire, as after any other failed refresh. Its expiry is not extended.
+                        bsg_log_debug(@"Unable to revalidate cached remote config: its ETag does not match");
                         if (currentTag && allowsUnconditionalRetry) {
                             [self loadRemoteConfigWithCurrentTag:nil allowsUnconditionalRetry:NO];
                             return;
