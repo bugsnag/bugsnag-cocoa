@@ -15,10 +15,17 @@
                              store:(BSGRemoteConfigStore *)store
                      configuration:(BugsnagConfiguration *)configuration;
 
+/**
+ * The config whose rules apply, or nil. There is no refresh timer: if no valid config is cached, or the cached one
+ * is in the last part of its lifetime, this starts a fetch in the background (unless one is in progress, a retry
+ * cooldown is active or the device is offline) and returns without waiting for it.
+ */
 - (BSGRemoteConfiguration *)currentConfiguration;
+/// Loads the cached config and retry state in the background. Starts no fetch.
 - (void)initialize;
-- (void)start;
-- (NSDate *)lastConfigUpdateTime;
+/// Changes every time the current config is replaced or cleared. Rules built from the config can be reused while
+/// it is unchanged.
+- (NSUInteger)configurationGeneration;
 - (BOOL)hasValidConfig;
 - (BOOL)isRemoteConfigEnabled;
 /**

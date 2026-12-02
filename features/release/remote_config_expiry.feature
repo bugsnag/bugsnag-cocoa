@@ -211,3 +211,146 @@ Feature: Remote config error-first cache behavior
     Then the error is valid for the error reporting API
     And the event "unhandled" is false
     And I discard the oldest error
+
+  # A mismatched 304 confirms a different version than the cached one. These scenarios use an expired config:
+  # each config's expiry is shortened by a random amount, so this fixture's error timings cannot reliably land
+  # in the refresh window of a config that is still valid. The cases where an unexpired config's rules are kept
+  # are covered by the unit tests in BSGRemoteConfigLoadProtectionTests.
+
+  Scenario: Expired config answered by a 304 for another version is replaced by the retry's config
+    When I prepare an error config with:
+     | type     | name          | value                                 |
+     | property | body          | @features/support/config/no_rules.json |
+     | property | status        | 200                                   |
+     | header   | Cache-Control | max-age=4                             |
+     | header   | ETag          | "v1"                                  |
+    And I run "RemoteConfigExpiryScenario"
+    And I wait for 1 error config to be requested
+    And I make the test fixture wait for 1 second
+    And I prepare an error config with:
+     | type     | name          | value       |
+     | property | status        | 304         |
+     | header   | Cache-Control | max-age=100 |
+     | header   | ETag          | "v2"        |
+    And I prepare an error config with:
+     | type     | name          | value                                   |
+     | property | body          | @features/support/config/rules_all.json |
+     | property | status        | 200                                     |
+     | header   | Cache-Control | max-age=100                             |
+     | header   | ETag          | "v2"                                    |
+    # The revalidation gets the mismatched 304 and retries once without a tag; the retry's ALL rule then
+    # discards the last error
+    And I wait to receive 2 errors
+    And the received errors match:
+        | exceptions.0.errorClass | exceptions.0.message |
+        | RemoteConfigExpiryError | Err 0                |
+        | RemoteConfigExpiryError | Err 1                |
+    And I discard all errors
+    Then I should receive no errors
+    And I wait to receive 3 error config requests
+    And the error config request "If-None-Match" header is not present
+    And I discard the oldest error config request
+    And the error config request "If-None-Match" header equals '"v1"'
+    And I discard the oldest error config request
+    And the error config request "If-None-Match" header is not present
+
+  Scenario: Expired config answered by a 304 for another version keeps delivering errors when the retry fails
+    When I prepare an error config with:
+     | type     | name          | value                                   |
+     | property | body          | @features/support/config/rules_all.json |
+     | property | status        | 200                                     |
+     | header   | Cache-Control | max-age=4                               |
+     | header   | ETag          | "v1"                                    |
+    And I run "RemoteConfigExpiryScenario"
+    And I wait for 1 error config to be requested
+    And I make the test fixture wait for 1 second
+    And I prepare an error config with:
+     | type     | name          | value       |
+     | property | status        | 304         |
+     | header   | Cache-Control | max-age=100 |
+     | header   | ETag          | "v2"        |
+    And I prepare an error config with:
+     | type     | name   | value |
+     | property | status | 500   |
+    # The expired ALL rule no longer applies, the retry fails, and its backoff stops any further request
+    And I wait to receive 3 errors
+    And the received errors match:
+        | exceptions.0.errorClass | exceptions.0.message |
+        | RemoteConfigExpiryError | Err 0                |
+        | RemoteConfigExpiryError | Err 1                |
+        | RemoteConfigExpiryError | Err 2                |
+    And I wait to receive 3 error config requests
+    And I discard the oldest error config request
+    And the error config request "If-None-Match" header equals '"v1"'
+    And I discard the oldest error config request
+    And the error config request "If-None-Match" header is not present
+
+  Scenario: A 304 to the tagless retry does not restore the config the server said is out of date
+    When I prepare an error config with:
+     | type     | name          | value                                   |
+     | property | body          | @features/support/config/rules_all.json |
+     | property | status        | 200                                     |
+     | header   | Cache-Control | max-age=4                               |
+     | header   | ETag          | "v1"                                    |
+    And I run "RemoteConfigExpiryScenario"
+    And I wait for 1 error config to be requested
+    And I make the test fixture wait for 1 second
+    And I prepare an error config with:
+     | type     | name          | value       |
+     | property | status        | 304         |
+     | header   | Cache-Control | max-age=100 |
+     | header   | ETag          | "v2"        |
+    And I prepare an error config with:
+     | type     | name          | value       |
+     | property | status        | 304         |
+     | header   | Cache-Control | max-age=100 |
+     | header   | ETag          | "v1"        |
+    # The retry sent no tag, so its 304 naming v1 confirms nothing: the ALL rule is not restored and every
+    # error is delivered
+    And I wait to receive 3 errors
+    And the received errors match:
+        | exceptions.0.errorClass | exceptions.0.message |
+        | RemoteConfigExpiryError | Err 0                |
+        | RemoteConfigExpiryError | Err 1                |
+        | RemoteConfigExpiryError | Err 2                |
+    And I wait to receive 3 error config requests
+    And I discard the oldest error config request
+    And I discard the oldest error config request
+    And the error config request "If-None-Match" header is not present
+
+  # The other scenarios zero the first-fetch jitter and the minimum lifetime so their timings are deterministic.
+  # This one runs with the SDK's defaults (up to 10 seconds of jitter, at least 15 minutes of lifetime).
+  Scenario: With production timing the first error fetches once and a short max-age is kept for the minimum lifetime
+    When I prepare an error config with:
+     | type     | name          | value                                 |
+     | property | body          | @features/support/config/no_rules.json |
+     | property | status        | 200                                   |
+     | header   | Cache-Control | max-age=4                             |
+     | header   | ETag          | "production-timing"                   |
+    And I set the app to "production-timing" mode
+    And I run "RemoteConfigExpiryScenario"
+    # The first fetch waits up to 10 seconds; errors are delivered meanwhile and start no second request
+    And I wait to receive 3 errors
+    And the received errors match:
+        | exceptions.0.errorClass | exceptions.0.message |
+        | RemoteConfigExpiryError | Err 0                |
+        | RemoteConfigExpiryError | Err 1                |
+        | RemoteConfigExpiryError | Err 2                |
+    And I wait to receive 1 error config request
+    And the error config request "If-None-Match" header is not present
+    And I discard all errors
+    And I discard the oldest error config request
+    # Give the app a moment to save the config before it is killed, so the relaunch below is not stopped by the
+    # cooldown that an attempt interrupted mid-request would start
+    And I wait for 1 second
+    # max-age=4 has long passed, but the minimum lifetime keeps the cached config, so a relaunch fetches nothing
+    And I kill and relaunch the app
+    And I set the app to "production-timing" mode
+    And I run "RemoteConfigExpiryScenario"
+    And I wait to receive 3 errors
+    And the received errors match:
+        | exceptions.0.errorClass | exceptions.0.message |
+        | RemoteConfigExpiryError | Err 0                |
+        | RemoteConfigExpiryError | Err 1                |
+        | RemoteConfigExpiryError | Err 2                |
+    Then I should receive no error config requests

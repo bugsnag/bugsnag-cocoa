@@ -13,12 +13,15 @@
 NS_ASSUME_NONNULL_BEGIN
 
 /**
- * Durable retry state for remote config fetches, scoped to the app version and build that wrote it.
+ * Durable retry state for remote config fetches, scoped to the app version and build that wrote it, and to its
+ * API key, configuration URL and release stage (see -[BSGRemoteConfigStore configurationSourceIdentifier]).
  */
 @interface BSGRemoteConfigFetchState: NSObject
 
 @property (nullable, nonatomic, copy) NSString *appVersion;
 @property (nullable, nonatomic, copy) NSString *bundleVersion;
+/// The configurationSourceIdentifier of the configuration that wrote this state.
+@property (nullable, nonatomic, copy) NSString *sourceIdentifier;
 @property (nonatomic) NSUInteger fetchFailureCount;
 @property (nullable, nonatomic, strong) NSDate *nextAllowedFetchAt;
 /// Set before a request is sent and cleared once its outcome is recorded.
@@ -64,6 +67,9 @@ typedef NS_ENUM(NSInteger, BSGRemoteConfigExpiryUpdateResult) {
 - (nullable BSGRemoteConfiguration *)loadConfiguration;
 /// Whether the cached config is the version with this ETag (weak and strong forms of a tag match).
 - (BOOL)hasConfigurationWithTag:(nullable NSString *)configurationTag;
+/// Identifies what the cache and retry state belong to: the API key, configuration URL, app version, build, release
+/// stage and payload version. It is the first 16 hex digits of a SHA-256, so it never contains the API key.
+- (NSString *)configurationSourceIdentifier;
 - (void)clear;
 
 - (nullable BSGRemoteConfigFetchState *)loadFetchState;

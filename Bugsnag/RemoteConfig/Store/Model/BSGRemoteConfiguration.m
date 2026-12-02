@@ -58,8 +58,14 @@ static NSString const *MatchTypeKey = @"matchType";
         return nil;
     }
     NSMutableArray *discardRules = [NSMutableArray array];
-    NSArray *discardRulesJson = json[DiscardRulesKey];
-    for (NSDictionary *ruleJson in discardRulesJson) {
+    // The JSON comes from the config service or the cache file, so check every type before using it. Iterating a
+    // value that is not an array (null, a string, a number) throws, and nothing up the stack catches it: a bad
+    // response would crash the app, and a bad cache file would crash it on every launch.
+    id discardRulesJson = [json isKindOfClass:[NSDictionary class]] ? json[DiscardRulesKey] : nil;
+    if (![discardRulesJson isKindOfClass:[NSArray class]]) {
+        discardRulesJson = nil;
+    }
+    for (NSDictionary *ruleJson in (NSArray *)discardRulesJson) {
         if (![ruleJson isKindOfClass:[NSDictionary class]]) {
             continue;
         }

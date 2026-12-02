@@ -48,8 +48,7 @@ static BOOL BSGRemoteConfigDeviceIsOffline(void) {
 @property (nonatomic, strong) BugsnagConfiguration *configuration;
 @property (nonatomic, strong) BSGRemoteConfiguration *remoteConfig;
 @property (nonatomic, strong) BSGRemoteConfigFetchState *fetchState;
-@property (nonatomic, strong) NSTimer *timer;
-@property (nonatomic, strong) NSDate *lastConfigUpdateTime;
+@property (nonatomic) NSUInteger configurationGeneration;
 @property (nonatomic) BOOL didReadLocalConfig;
 @property (nonatomic) BOOL didLoadFetchState;
 @property (nonatomic) BOOL isLoadingRemoteConfig;
@@ -88,8 +87,9 @@ static NSTimeInterval const BSGRemoteConfigClockSkewTolerance = 5 * 60;
 /// A config cannot have been fetched in the future, and its expiry is never more than the maximum lifetime after
 /// it was fetched. Either means the device clock was ahead when it was fetched and has since been set back (by the
 /// user, or by a network time update), so the config's real age is unknown. The expiry date alone would keep it,
-/// and its discard rules, for as long as the clock was ahead, past the maximum lifetime. The expiry check catches
-/// configs cached by an older SDK, which have no fetch time.
+/// and its discard rules, for as long as the clock was ahead, past the maximum lifetime. The expiry check is
+/// defensive: it covers a cached file without a fetch time (configs cached by older SDKs are stored under another
+/// name and never read).
 static BOOL BSGRemoteConfigWasFetchedWhileClockWasAhead(BSGRemoteConfiguration *config) {
     if (config.fetchedAt && [config.fetchedAt timeIntervalSinceNow] > BSGRemoteConfigClockSkewTolerance) {
         return YES;
@@ -162,26 +162,11 @@ static BOOL BSGRemoteConfigIsUsable(BSGRemoteConfiguration *config) {
     }
 }
 
-- (void)start {
-    // Remote Config is fetched asynchronously after an error requires a refresh.
-    /*
-    @synchronized (self) {
-        if ([self isRemoteConfigEnabled]) {
-            [self startPeriodicUpdateTimer];
-        }
-    }
-    */
-}
-
-- (void)dealloc {
-    /*
-    [self.timer invalidate];
-    */
-}
-
 - (void)setRemoteConfig:(BSGRemoteConfiguration *)remoteConfig {
     _remoteConfig = remoteConfig;
-    self.lastConfigUpdateTime = [NSDate date];
+    // A counter rather than a timestamp: rules built from an older config must be rebuilt whatever the device
+    // clock does (a timestamp comparison keeps old rules after the clock is set back).
+    self.configurationGeneration++;
 }
 
 // Also read by the event upload thread while a fetch result may be changing the config on another thread.
@@ -191,9 +176,9 @@ static BOOL BSGRemoteConfigIsUsable(BSGRemoteConfiguration *config) {
     }
 }
 
-- (NSDate *)lastConfigUpdateTime {
+- (NSUInteger)configurationGeneration {
     @synchronized (self) {
-        return _lastConfigUpdateTime;
+        return _configurationGeneration;
     }
 }
 
@@ -320,13 +305,15 @@ allowsUnconditionalRetry:(BOOL)allowsUnconditionalRetry {
                 } else {
                     self.remoteConfig = response.configuration;
                     if ([self.store hasConfigurationWithTag:response.configuration.configurationTag]) {
-                        // The file already holds this version, so its rules are the current ones: keep it, and the
-                        // next launch revalidates it with a 304 rather than downloading it again.
+                        // The file already holds this version, so its rules are the current ones: keep it. The next
+                        // launch uses it until its own (older) expiry, then revalidates it with a 304 rather than
+                        // downloading it again.
                         bsg_log_warn(@"Unable to persist remote config; it will be used until the app exits");
                     } else {
                         // The file holds an older version. Remove it, so the next launch fetches the current config
-                        // instead of applying rules the server has replaced. Removing a file normally works even when
-                        // the disk is too full to write one; if it fails too, the older config is used next launch.
+                        // instead of applying rules the server has replaced. Removing a file usually works even when
+                        // the disk is too full to write one, but not when the directory is read-only; if removing
+                        // fails too, the older config is used next launch until it expires.
                         bsg_log_warn(@"Unable to persist remote config; removing the outdated cached copy");
                         [self.store clear];
                     }
@@ -384,10 +371,12 @@ allowsUnconditionalRetry:(BOOL)allowsUnconditionalRetry {
                         // arrives: a successful one replaces it, and if the retry fails its rules keep applying
                         // until they expire, as after any other failed refresh. Its expiry is not extended.
                         bsg_log_debug(@"Unable to revalidate cached remote config: its ETag does not match");
-                        // The in-memory config is the one whose rules apply. After a failed write the copy on
-                        // disk can be older (an expired expiry, or an older version), so it decides only when
-                        // there is no config in memory.
-                        BSGRemoteConfiguration *cachedConfiguration = self.remoteConfig ?: [self.store loadConfiguration];
+                        // Judge the config whose tag the request sent, as the expiry update above did: it is the
+                        // in-memory one (whose rules apply) or, if memory was empty, the copy on disk. After a
+                        // failed write the copy on disk can be older (an expired expiry, or an older version), so
+                        // it decides only when neither is available. The fallbacks are defensive: a request that
+                        // reaches this point sent a tag, so it always has a config.
+                        BSGRemoteConfiguration *cachedConfiguration = requestConfiguration ?: self.remoteConfig ?: [self.store loadConfiguration];
                         if (!BSGRemoteConfigIsUsable(cachedConfiguration)) {
                             // An expired config's rules no longer apply (nor do those of one whose age is unknown
                             // because it was fetched while the clock was ahead), so there is nothing to keep. Drop it so
@@ -476,11 +465,15 @@ allowsUnconditionalRetry:(BOOL)allowsUnconditionalRetry {
 
     NSString *appVersion = self.configuration.appVersion;
     NSString *bundleVersion = self.configuration.bundleVersion;
+    NSString *sourceIdentifier = [self.store configurationSourceIdentifier];
     BSGRemoteConfigFetchState *state = [self.store loadFetchState];
     if (state && (![state.appVersion ?: @"" isEqualToString:appVersion ?: @""] ||
-                  ![state.bundleVersion ?: @"" isEqualToString:bundleVersion ?: @""])) {
-        // Retry state is scoped to the app version and build, so a new binary is not locked out by a
-        // previous one's cooldown.
+                  ![state.bundleVersion ?: @"" isEqualToString:bundleVersion ?: @""] ||
+                  ![state.sourceIdentifier ?: @"" isEqualToString:sourceIdentifier])) {
+        // Retry state is scoped like the cached config: to the app version and build, so a new binary is not
+        // locked out by a previous one's cooldown, and to the API key, configuration URL and release stage, so a
+        // cooldown earned by another project, config service (or a mistyped URL) or stage does not delay this
+        // one's fetch.
         [self.store clearFetchState];
         state = nil;
     }
@@ -488,6 +481,7 @@ allowsUnconditionalRetry:(BOOL)allowsUnconditionalRetry {
         state = [BSGRemoteConfigFetchState new];
         state.appVersion = appVersion;
         state.bundleVersion = bundleVersion;
+        state.sourceIdentifier = sourceIdentifier;
     }
     self.fetchState = state;
 
@@ -498,10 +492,18 @@ allowsUnconditionalRetry:(BOOL)allowsUnconditionalRetry {
             // again and start in a cooldown. Remove it; the backoff recorded above still applies to this run.
             [self.store clearFetchState];
         }
-    } else if (state.nextAllowedFetchAt &&
-               [state.nextAllowedFetchAt timeIntervalSinceNow] > BSGRemoteConfigBackoffCap) {
-        // Guards against the device clock having been ahead when the cooldown was stored.
-        state.nextAllowedFetchAt = [NSDate dateWithTimeIntervalSinceNow:BSGRemoteConfigBackoffCap];
+    } else {
+        [self capCooldown];
+    }
+}
+
+// A cooldown never lasts longer than the backoff cap. One further away was set while the device clock was ahead
+// and the clock has since been corrected. Applied both to the state loaded at launch and to the in-memory state
+// on every check, so a long-running process is not locked out for as long as the clock was wrong.
+- (void)capCooldown {
+    NSDate *nextAllowedFetchAt = self.fetchState.nextAllowedFetchAt;
+    if (nextAllowedFetchAt && [nextAllowedFetchAt timeIntervalSinceNow] > BSGRemoteConfigBackoffCap) {
+        self.fetchState.nextAllowedFetchAt = [NSDate dateWithTimeIntervalSinceNow:BSGRemoteConfigBackoffCap];
         [self persistFetchState];
     }
 }
@@ -514,24 +516,6 @@ allowsUnconditionalRetry:(BOOL)allowsUnconditionalRetry {
         self.remoteConfig = nil;
     }
 }
-
-/*
-- (void)startPeriodicUpdateTimer {
-    CGFloat randomMultiplier = (CGFloat)arc4random() / (CGFloat)UINT32_MAX;
-    NSTimeInterval updateInterval = self.configuration.remoteConfigUpdateInterval -
-                                     (self.configuration.remoteConfigUpdateTolerance * randomMultiplier);
-
-    self.timer = [NSTimer scheduledTimerWithTimeInterval:updateInterval
-                                                  target:self
-                                                selector:@selector(updateRemoteConfig)
-                                                userInfo:nil
-                                                 repeats:YES];
-
-    if (@available(iOS 10.0, macOS 10.12, tvOS 10.0, watchOS 3.0, *)) {
-        self.timer.tolerance = self.configuration.remoteConfigUpdateTolerance;
-    }
-}
-*/
 
 - (void)clearLocalStore {
     [self.store clear];
@@ -570,6 +554,7 @@ allowsUnconditionalRetry:(BOOL)allowsUnconditionalRetry {
 }
 
 - (BOOL)isCooldownActive {
+    [self capCooldown];
     NSDate *nextAllowedFetchAt = self.fetchState.nextAllowedFetchAt;
     return nextAllowedFetchAt && [nextAllowedFetchAt timeIntervalSinceNow] > 0;
 }

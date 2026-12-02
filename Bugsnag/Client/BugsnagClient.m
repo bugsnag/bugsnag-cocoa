@@ -386,7 +386,6 @@ static void BSGApplyFileBackupSupportToCrashGeneratedFiles(BSGFileLocations *fil
     }
 
     [self.eventUploader uploadStoredEvents];
-    [self.remoteConfigHandler start];
     
 #if BSG_HAVE_APP_HANG_DETECTION
     // App hang detector deliberately started after sendLaunchCrashSynchronously (which by design may itself trigger an app hang)

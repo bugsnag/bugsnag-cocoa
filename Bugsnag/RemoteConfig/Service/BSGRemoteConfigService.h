@@ -15,6 +15,9 @@
 /// The longest a config is kept: its expiry is never more than this after it was fetched.
 FOUNDATION_EXPORT NSTimeInterval const BSGRemoteConfigMaximumLifetime;
 
+/// The config format version the request asks for. A cached config fetched with another version is not reused.
+FOUNDATION_EXPORT NSString * _Nonnull const BSGRemoteConfigPayloadVersion;
+
 typedef NS_ENUM(NSUInteger, BSGRemoteConfigServiceResponseType) {
     BSGRemoteConfigServiceResponseTypeSuccess,
     BSGRemoteConfigServiceResponseTypeError,
