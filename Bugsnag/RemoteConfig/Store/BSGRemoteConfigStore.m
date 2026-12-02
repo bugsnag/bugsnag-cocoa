@@ -118,9 +118,16 @@ static NSString * const BSGFetchStateAttemptInProgressKey = @"attemptInProgress"
 
 - (BSGRemoteConfigExpiryUpdateResult)updateExpiryDate:(NSDate *)expiryDate
                                      configurationTag:(NSString *)configurationTag
+                                  cachedConfiguration:(BSGRemoteConfiguration *)cachedConfiguration
                                         configuration:(BSGRemoteConfiguration *__autoreleasing *)revalidatedConfiguration {
     *revalidatedConfiguration = nil;
-    BSGRemoteConfiguration *configuration = [self loadConfiguration];
+    // The caller passes the config whose tag the request sent (normally the in-memory one), so that is the version
+    // the 304 confirms. After a failed save the disk can hold an older version; comparing with it would reject a
+    // valid 304 and cost a second request. Work on a copy so the caller's config is only replaced once the result
+    // is known.
+    BSGRemoteConfiguration *configuration = cachedConfiguration
+        ? [BSGRemoteConfiguration configFromJson:[cachedConfiguration toJson]]
+        : [self loadConfiguration];
     if (configuration == nil) {
         return BSGRemoteConfigExpiryUpdateResultMissing;
     }
@@ -137,6 +144,12 @@ static NSString * const BSGFetchStateAttemptInProgressKey = @"attemptInProgress"
         return BSGRemoteConfigExpiryUpdateResultWriteFailed;
     }
     return BSGRemoteConfigExpiryUpdateResultUpdated;
+}
+
+- (BOOL)hasConfigurationWithTag:(NSString *)configurationTag {
+    NSString *tag = BSGNormalizeETag(configurationTag);
+    NSString *storedTag = BSGNormalizeETag([self loadConfiguration].configurationTag);
+    return tag != nil && storedTag != nil && [storedTag isEqualToString:tag];
 }
 
 - (BSGRemoteConfiguration *)loadConfiguration {

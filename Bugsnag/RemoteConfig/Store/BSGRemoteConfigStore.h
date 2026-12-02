@@ -50,13 +50,20 @@ typedef NS_ENUM(NSInteger, BSGRemoteConfigExpiryUpdateResult) {
 /**
  * Applies a 304 response's expiry date to the cached config.
  *
+ * @param cachedConfiguration The config whose tag the request sent, captured when it was sent (the in-memory
+ *        config can be cleared while the request is in flight). It is compared with the 304's tag instead of
+ *        the copy on disk, which can be older. When nil, the copy on disk is used. It is not modified; a
+ *        matching config is saved (and returned) as a copy, which also replaces an older copy on disk.
  * @param configuration Set to the revalidated config, with the new expiry date, when the result is
  *        Updated or WriteFailed. A WriteFailed config is still valid; only its new expiry is not on disk.
  */
 - (BSGRemoteConfigExpiryUpdateResult)updateExpiryDate:(nullable NSDate *)expiryDate
                                      configurationTag:(nullable NSString *)configurationTag
+                                  cachedConfiguration:(nullable BSGRemoteConfiguration *)cachedConfiguration
                                         configuration:(BSGRemoteConfiguration *_Nullable __autoreleasing *_Nonnull)configuration;
 - (nullable BSGRemoteConfiguration *)loadConfiguration;
+/// Whether the cached config is the version with this ETag (weak and strong forms of a tag match).
+- (BOOL)hasConfigurationWithTag:(nullable NSString *)configurationTag;
 - (void)clear;
 
 - (nullable BSGRemoteConfigFetchState *)loadFetchState;

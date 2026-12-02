@@ -12,6 +12,9 @@
 #import "BugsnagDevice.h"
 #import "BugsnagApp.h"
 
+/// The longest a config is kept: its expiry is never more than this after it was fetched.
+FOUNDATION_EXPORT NSTimeInterval const BSGRemoteConfigMaximumLifetime;
+
 typedef NS_ENUM(NSUInteger, BSGRemoteConfigServiceResponseType) {
     BSGRemoteConfigServiceResponseTypeSuccess,
     BSGRemoteConfigServiceResponseTypeError,
