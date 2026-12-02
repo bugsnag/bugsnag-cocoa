@@ -1043,6 +1043,41 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     XCTAssertEqual(service.requestCount, 3);
     XCTAssertEqualObjects(service.requestedTags.lastObject, @"v1");
 }
+- (void)test304WithoutALifetimeKeepsTheConfigsOwnLifetime {
+    // The config was fetched with a 1-hour lifetime. Its refresh gets a 304 with no Cache-Control: it must last
+    // another hour, not the 26-hour default, and it is not shortened again.
+    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+    store.configuration = [self configFetchedAgo:55 * Minute expiringIn:5 * Minute];
+    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
+    BSGRemoteConfigServiceResponse *confirmed = BSGResponseWithType(BSGRemoteConfigServiceResponseTypeNotModified);
+    confirmed.configurationTag = @"v1";
+    service.response = confirmed;
+    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
+
+    BSGRemoteConfiguration *current = [handler currentConfiguration];
+    XCTAssertEqual(service.requestCount, 1);
+    XCTAssertEqual(current.discardRules.count, 1);
+    XCTAssertEqualWithAccuracy([store.configuration.expiryDate timeIntervalSinceNow], Hour, 2);
+    XCTAssertEqualWithAccuracy([store.configuration.fetchedAt timeIntervalSinceNow], 0, 2);
+    XCTAssertEqual(store.fetchState.fetchFailureCount, 0);
+}
+- (void)test304WithoutALifetimeForAConfigWithoutAFetchTimeUsesTheDefaultLifetime {
+    // Defensive: without a fetch time the config's lifetime is unknown, so the default (interval + tolerance,
+    // shortened by up to 10%) applies.
+    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+    store.configuration = [BSGRemoteConfiguration configFromJson:@{} eTag:@"v1" expiryDate:[NSDate dateWithTimeIntervalSinceNow:-Minute]];
+    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
+    [service setValue:[[BSGTestRemoteConfigConfiguration alloc] initWithApiKey:DUMMY_APIKEY_32CHAR_1] forKey:@"configuration"];
+    BSGRemoteConfigServiceResponse *confirmed = BSGResponseWithType(BSGRemoteConfigServiceResponseTypeNotModified);
+    confirmed.configurationTag = @"v1";
+    service.response = confirmed;
+    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
+
+    XCTAssertNotNil([handler currentConfiguration]);
+    NSTimeInterval lifetime = [store.configuration.expiryDate timeIntervalSinceNow];
+    XCTAssertGreaterThanOrEqual(lifetime, 26 * Hour * 0.9 - 2);
+    XCTAssertLessThanOrEqual(lifetime, 26 * Hour + 2);
+}
 #pragma mark - Device clock corrections
 
 /// A config fetched while the device clock was `ahead` ahead (24 h lifetime), after the clock was corrected.
@@ -2984,5 +3019,37 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:nil];
     XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeError);
     XCTAssertNil(response.configuration);
+}
+- (void)test304WithoutAPositiveMaxAgeLeavesTheLifetimeToTheHandler {
+    // A 304 without a positive max-age says nothing about the lifetime, so it carries no expiry: the handler keeps
+    // the confirmed config's own lifetime instead of the default.
+    for (id cacheControl in @[[NSNull null], @"no-cache", @"max-age=0", @"private"]) {
+        BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
+        session.statusCode = 304;
+        session.headers = [cacheControl isKindOfClass:[NSString class]] ? @{@"Cache-Control": cacheControl} : @{};
+        BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:@"\"v1\""];
+        XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeNotModified, @"Cache-Control: %@", cacheControl);
+        XCTAssertNil(response.expiryDate, @"Cache-Control: %@", cacheControl);
+    }
+    BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
+    session.statusCode = 304;
+    session.headers = @{@"Cache-Control": @"max-age=3600"};
+    XCTAssertNotNil([self responseForSession:session tag:@"\"v1\""].expiryDate, @"a positive max-age still sets the expiry");
+}
+- (void)testExpiryDateForALifetimeKeepsTheLimits {
+    BSGTestRemoteConfigConfiguration *configuration = [[BSGTestRemoteConfigConfiguration alloc] initWithApiKey:DUMMY_APIKEY_32CHAR_1];
+    BSGRemoteConfigService *service = [BSGRemoteConfigService serviceWithSession:(NSURLSession *)[BSGRemoteConfigSessionMock new]
+                                                                   configuration:configuration
+                                                                        notifier:[BugsnagNotifier new]
+                                                                          device:[BugsnagDevice new]
+                                                                             app:[BugsnagApp new]];
+    XCTAssertEqualWithAccuracy([[service expiryDateForLifetime:Hour shortened:NO] timeIntervalSinceNow], Hour, 1);
+    XCTAssertEqualWithAccuracy([[service expiryDateForLifetime:60 shortened:NO] timeIntervalSinceNow], 15 * Minute, 1,
+                               @"raised to the minimum lifetime");
+    XCTAssertEqualWithAccuracy([[service expiryDateForLifetime:30 * 24 * Hour shortened:NO] timeIntervalSinceNow],
+                               BSGRemoteConfigMaximumLifetime, 1, @"capped at the maximum lifetime");
+    NSTimeInterval defaultLifetime = [[service expiryDateForLifetime:0 shortened:YES] timeIntervalSinceNow];
+    XCTAssertGreaterThanOrEqual(defaultLifetime, 26 * Hour * 0.9 - 1, @"no lifetime uses the default, shortened");
+    XCTAssertLessThanOrEqual(defaultLifetime, 26 * Hour + 1);
 }
 @end

@@ -334,8 +334,20 @@ allowsUnconditionalRetry:(BOOL)allowsUnconditionalRetry {
                 }
                 // The service fills in the request's tag when the 304 has no ETag, so this is never nil.
                 NSString *configurationTag = response.configurationTag ?: currentTag;
+                NSDate *expiryDate = response.expiryDate;
+                if (!expiryDate) {
+                    // The 304 gave no lifetime (no positive max-age), so keep the confirmed config's own: a config
+                    // the server said lasts an hour must not become a 26-hour one just because its 304 left out
+                    // Cache-Control. It was shortened when first fetched, so it is not shortened again. Without a
+                    // fetch time (a defensive case) its lifetime is unknown and the default applies.
+                    NSTimeInterval previousLifetime = requestConfiguration.fetchedAt
+                        ? [requestConfiguration.expiryDate timeIntervalSinceDate:requestConfiguration.fetchedAt] : 0;
+                    expiryDate = previousLifetime > 0
+                        ? [self.service expiryDateForLifetime:previousLifetime shortened:NO]
+                        : [self.service expiryDateForLifetime:0 shortened:YES];
+                }
                 BSGRemoteConfiguration *revalidatedConfiguration = nil;
-                BSGRemoteConfigExpiryUpdateResult result = [self.store updateExpiryDate:response.expiryDate
+                BSGRemoteConfigExpiryUpdateResult result = [self.store updateExpiryDate:expiryDate
                                                                       configurationTag:configurationTag
                                                                    cachedConfiguration:requestConfiguration
                                                                          configuration:&revalidatedConfiguration];

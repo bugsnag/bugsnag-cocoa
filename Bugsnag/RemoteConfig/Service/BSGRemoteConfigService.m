@@ -219,7 +219,12 @@ static BOOL BSGIsNetworkUnavailableError(NSError *error) {
 
         NSDate *expiryDate = [strongSelf expiryDateFromCacheControl:cacheControl];
         if (httpResponse.statusCode == HTTPStatusCodeNotModified) {
-            // A 304 confirms the config the request named, so without an ETag it keeps that config's tag.
+            // A 304 confirms the config the request named, so without an ETag it keeps that config's tag. Without a
+            // positive max-age it says nothing about the lifetime: the expiry is left nil, and the handler keeps the
+            // confirmed config's own lifetime instead of applying the long default to it.
+            if ([strongSelf parseMaxAgeFromCacheControl:cacheControl] <= 0) {
+                expiryDate = nil;
+            }
             completion([BSGRemoteConfigServiceResponse responseWithNewExpiryDate:expiryDate
                                                                 configurationTag:etag ?: request.allHTTPHeaderFields[IfNoneMatchHeader]]);
             return;
@@ -291,7 +296,10 @@ static BOOL BSGIsNetworkUnavailableError(NSError *error) {
 }
 
 - (NSDate *)expiryDateFromCacheControl:(NSString *)cacheControl {
-    NSTimeInterval lifetime = [self parseMaxAgeFromCacheControl:cacheControl];
+    return [self expiryDateForLifetime:[self parseMaxAgeFromCacheControl:cacheControl] shortened:YES];
+}
+
+- (NSDate *)expiryDateForLifetime:(NSTimeInterval)lifetime shortened:(BOOL)shortened {
     if (lifetime <= 0) {
         lifetime = self.configuration.remoteConfigUpdateInterval +
                    self.configuration.remoteConfigUpdateTolerance;
@@ -300,6 +308,9 @@ static BOOL BSGIsNetworkUnavailableError(NSError *error) {
     // update interval) would make every error fetch the config again. Keep each config for a minimum time.
     lifetime = MAX(lifetime, MAX(0, self.configuration.remoteConfigMinimumLifetime));
     lifetime = MIN(lifetime, BSGRemoteConfigMaximumLifetime);
+    if (!shortened) {
+        return [NSDate dateWithTimeIntervalSinceNow:lifetime];
+    }
     double randomFraction = (double)arc4random() / (double)UINT32_MAX;
     return [NSDate dateWithTimeIntervalSinceNow:[[self class] jitteredLifetime:lifetime randomFraction:randomFraction]];
 }
