@@ -168,14 +168,14 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     [super tearDown];
 }
 - (BSGRemoteConfigHandler *)handlerWithService:(BSGRecordingRemoteConfigService *)service
-                                         store:(BSGInMemoryRemoteConfigStore *)store
+                                         store:(BSGRemoteConfigStore *)store
                               configurationURL:(NSURL *)configurationURL
                                     appVersion:(NSString *)appVersion {
     return [self handlerWithService:service store:store configurationURL:configurationURL
                          appVersion:appVersion firstFetchJitter:0];
 }
 - (BSGRemoteConfigHandler *)handlerWithService:(BSGRecordingRemoteConfigService *)service
-                                         store:(BSGInMemoryRemoteConfigStore *)store
+                                         store:(BSGRemoteConfigStore *)store
                               configurationURL:(NSURL *)configurationURL
                                     appVersion:(NSString *)appVersion
                               firstFetchJitter:(NSTimeInterval)firstFetchJitter {
@@ -194,7 +194,7 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     return handler;
 }
 - (BSGRemoteConfigHandler *)jitteredHandlerWithService:(BSGRecordingRemoteConfigService *)service
-                                                  store:(BSGInMemoryRemoteConfigStore *)store
+                                                  store:(BSGRemoteConfigStore *)store
                                        firstFetchJitter:(NSTimeInterval)firstFetchJitter {
     return [self handlerWithService:service store:store
                    configurationURL:[NSURL URLWithString:@"https://example.com/config"]
@@ -206,12 +206,12 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     [self waitForExpectations:@[expectation] timeout:seconds + 5];
 }
 - (BSGRemoteConfigHandler *)handlerWithService:(BSGRecordingRemoteConfigService *)service
-                                         store:(BSGInMemoryRemoteConfigStore *)store
+                                         store:(BSGRemoteConfigStore *)store
                               configurationURL:(NSURL *)configurationURL {
     return [self handlerWithService:service store:store configurationURL:configurationURL appVersion:@"1.0"];
 }
 - (BSGRemoteConfigHandler *)enabledHandlerWithService:(BSGRecordingRemoteConfigService *)service
-                                                 store:(BSGInMemoryRemoteConfigStore *)store {
+                                                 store:(BSGRemoteConfigStore *)store {
     return [self handlerWithService:service store:store configurationURL:[NSURL URLWithString:@"https://example.com/config"]];
 }
 - (void)waitForInitialization {
@@ -981,6 +981,67 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     BSGRemoteConfigHandler *relaunched = [self enabledHandlerWithService:relaunchService store:store];
     XCTAssertNil([relaunched currentConfiguration], @"no outdated rules apply after a relaunch");
     XCTAssertEqual(relaunchService.requestCount, 1, @"the relaunch fetches the current config");
+}
+- (void)testFailedSaveAndFailedRemovalKeepTheOutdatedCopyOnlyUntilItExpires {
+    // The real store with a read-only directory, where saving a file and removing one both fail. A refresh in v1's
+    // last hour brings v2: v2 applies for the rest of the run, but the outdated v1 file stays. A relaunch therefore
+    // applies v1 again, but only until v1's own expiry, which is at most the refresh window away (a config that is
+    // not yet due for a refresh never triggers the fetch that brings a newer version).
+    XCTSkipIf(geteuid() == 0, @"File permissions do not stop root from writing or removing files");
+    BugsnagConfiguration *storeConfiguration = [[BugsnagConfiguration alloc] initWithApiKey:DUMMY_APIKEY_32CHAR_1];
+    storeConfiguration.appVersion = @"1.0";
+    storeConfiguration.bundleVersion = BSGTestBundleVersion;
+    BSGRemoteConfigStore *store = [BSGRemoteConfigStore storeWithLocations:[BSGFileLocations current]
+                                                             configuration:storeConfiguration];
+    [store clear];
+    [store clearFetchState];
+    BSGRemoteConfiguration *v1 = [self configFetchedAgo:23.5 * Hour expiringIn:30 * Minute];
+    XCTAssertNotNil([store saveConfiguration:v1]);
+
+    NSString *directory = [BSGFileLocations current].remoteConfigurations;
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    void (^setReadOnly)(BOOL) = ^(BOOL readOnly) {
+        XCTAssertTrue([fileManager setAttributes:@{NSFilePosixPermissions: readOnly ? @0555 : @0755}
+                                    ofItemAtPath:directory error:nil]);
+    };
+    setReadOnly(YES);
+    [self addTeardownBlock:^{
+        [fileManager setAttributes:@{NSFilePosixPermissions: @0755} ofItemAtPath:directory error:nil];
+        [store clear];
+        [store clearFetchState];
+    }];
+
+    // The refresh brings v2. Saving it fails and so does removing v1.
+    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
+    service.response = [self successResponseWithTag:@"v2"];
+    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
+    BSGRemoteConfiguration *current = [handler currentConfiguration];
+    XCTAssertEqualObjects(service.requestedTags, (@[@"v1"]));
+    XCTAssertEqualObjects(current.configurationTag, @"v2", @"v2 applies for the rest of the run");
+    XCTAssertEqual(current.discardRules.count, 0);
+    BSGRemoteConfiguration *onDisk = [store loadConfiguration];
+    XCTAssertEqualObjects(onDisk.configurationTag, @"v1", @"the outdated file could not be removed");
+    XCTAssertEqual([store loadFetchState].fetchFailureCount, 0, @"the fetch itself succeeded");
+
+    // Relaunch while v1 is still unexpired: its rules apply again, and as it is in its refresh window the first
+    // error asks for the current config with v1's tag. This refresh fails, so v1 keeps applying until it expires.
+    service.response = BSGResponseWithType(BSGRemoteConfigServiceResponseTypeError);
+    BSGRemoteConfiguration *afterRelaunch = [[self enabledHandlerWithService:service store:store] currentConfiguration];
+    XCTAssertEqualObjects(afterRelaunch.configurationTag, @"v1");
+    XCTAssertEqual(afterRelaunch.discardRules.count, 1, @"the known limitation: v1's rules apply after a relaunch");
+    XCTAssertEqual(service.requestCount, 2);
+    XCTAssertEqualObjects(service.requestedTags.lastObject, @"v1");
+    XCTAssertLessThanOrEqual([afterRelaunch.expiryDate timeIntervalSinceNow], Hour, @"but only until its own expiry");
+
+    // Relaunch once v1 has expired: its rules no longer apply, and the current config is fetched with v1's tag.
+    setReadOnly(NO);
+    XCTAssertNotNil([store saveConfiguration:[self configFetchedAgo:24.5 * Hour expiringIn:-Minute]]);
+    [store clearFetchState];
+    setReadOnly(YES);
+    BSGRemoteConfiguration *afterExpiry = [[self enabledHandlerWithService:service store:store] currentConfiguration];
+    XCTAssertNil(afterExpiry, @"an expired v1 is never applied");
+    XCTAssertEqual(service.requestCount, 3);
+    XCTAssertEqualObjects(service.requestedTags.lastObject, @"v1");
 }
 #pragma mark - Device clock corrections
 
