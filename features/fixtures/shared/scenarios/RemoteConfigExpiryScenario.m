@@ -21,9 +21,17 @@
     [super configure];
     NSURL *configURL = [self.fixtureConfig.mazeRunnerURL URLByAppendingPathComponent:@"error-config"];
     self.config.endpoints.configuration = configURL.absoluteString;
-    // The scenario mode, when set, overrides the app version to simulate an app upgrade.
-    if (self.args.count > 0 && self.args[0].length > 0) {
-        self.config.appVersion = self.args[0];
+    NSString *mode = self.args.count > 0 ? self.args[0] : nil;
+    if ([mode isEqualToString:@"production-timing"]) {
+        // Scenario.configure zeroes the first-fetch jitter and minimum lifetime so timings are deterministic.
+        // This mode restores the SDK's defaults to check the error-first flow as customers' apps run it.
+        BugsnagConfiguration *defaults = [[BugsnagConfiguration alloc] initWithApiKey:self.fixtureConfig.apiKey];
+        for (NSString *key in @[@"remoteConfigFirstFetchJitter", @"remoteConfigMinimumLifetime"]) {
+            [self.config setValue:[defaults valueForKey:key] forKey:key];
+        }
+    } else if (mode.length > 0) {
+        // Any other scenario mode overrides the app version to simulate an app upgrade.
+        self.config.appVersion = mode;
     }
 }
 

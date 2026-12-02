@@ -128,6 +128,8 @@ static NSURLSession *getConfigDefaultURLSession(void) {
     [copy setFileBackupSupport:self.fileBackupSupport];
     [copy setPlugins:[self.plugins mutableCopyWithZone:zone]];
     [copy setReleaseStage:self.releaseStage];
+    [copy setRemoteConfigUpdateInterval:self.remoteConfigUpdateInterval];
+    [copy setRemoteConfigUpdateTolerance:self.remoteConfigUpdateTolerance];
     [copy setRemoteConfigFirstFetchJitter:self.remoteConfigFirstFetchJitter];
     [copy setRemoteConfigMinimumLifetime:self.remoteConfigMinimumLifetime];
     copy.session = self.session; // NSURLSession does not declare conformance to NSCopying
@@ -385,7 +387,12 @@ static NSURLSession *getConfigDefaultURLSession(void) {
     _apiKey = [apiKey copy];
 
     if (!self.endpoints.isCustom) {
-        self.endpoints = [BugsnagEndpointConfiguration defaultForApiKey:apiKey ?: @""];
+        // Only the notify and session endpoints depend on the API key (Hub keys use other hosts). Replacing the
+        // whole endpoint configuration would also reset the configuration endpoint, turning remote config back on
+        // after it was disabled, or pointing it back at the default service after it was customised.
+        BugsnagEndpointConfiguration *defaults = [BugsnagEndpointConfiguration defaultForApiKey:apiKey ?: @""];
+        self.endpoints.notify = defaults.notify;
+        self.endpoints.sessions = defaults.sessions;
     }
 }
 
