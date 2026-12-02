@@ -337,14 +337,16 @@ allowsUnconditionalRetry:(BOOL)allowsUnconditionalRetry {
             case BSGRemoteConfigServiceResponseTypeError:
                 break;
             case BSGRemoteConfigServiceResponseTypeNotModified: {
-                NSString *configurationTag = response.configurationTag ?: currentTag;
-                if (configurationTag == nil) {
-                    // A 304 that names no version (the response has no ETag and the request sent none, as in
-                    // the retry after a mismatched 304) confirms nothing, so it must not extend the cached
-                    // config. Count it as a failure.
-                    bsg_log_debug(@"Remote config 304 names no version; ignoring it");
+                if (currentTag == nil) {
+                    // A 304 is only valid for a request that sent a tag. One to a request that sent none (the
+                    // first fetch, or the retry after a mismatched 304) confirms nothing, whatever ETag it names:
+                    // after a mismatch the server has just said the cached version is out of date. It must not
+                    // extend the cached config, so count it as a failure. The retry accepts only a 200.
+                    bsg_log_debug(@"Remote config 304 for a request that sent no tag; ignoring it");
                     break;
                 }
+                // The service fills in the request's tag when the 304 has no ETag, so this is never nil.
+                NSString *configurationTag = response.configurationTag ?: currentTag;
                 BSGRemoteConfiguration *revalidatedConfiguration = nil;
                 BSGRemoteConfigExpiryUpdateResult result = [self.store updateExpiryDate:response.expiryDate
                                                                       configurationTag:configurationTag
@@ -369,9 +371,9 @@ allowsUnconditionalRetry:(BOOL)allowsUnconditionalRetry {
                         self.remoteConfig = nil;
                         [self.store clear];
                         if (currentTag && allowsUnconditionalRetry) {
-                            // The retry sends no tag; a 304 to it is compared with the config still held.
+                            // The retry sends no tag, so only a 200 is accepted; a 304 to it counts as a failure.
                             [self loadRemoteConfigWithCurrentTag:nil
-                                            requestConfiguration:self.remoteConfig
+                                            requestConfiguration:nil
                                         allowsUnconditionalRetry:NO];
                             return;
                         }
@@ -394,9 +396,10 @@ allowsUnconditionalRetry:(BOOL)allowsUnconditionalRetry {
                             [self.store clear];
                         }
                         if (currentTag && allowsUnconditionalRetry) {
-                            // The retry sends no tag; a 304 to it is compared with the config still held.
+                            // The retry sends no tag, so only a 200 is accepted; a 304 to it counts as a failure
+                            // and the kept config's expiry is not extended.
                             [self loadRemoteConfigWithCurrentTag:nil
-                                            requestConfiguration:self.remoteConfig
+                                            requestConfiguration:nil
                                         allowsUnconditionalRetry:NO];
                             return;
                         }
