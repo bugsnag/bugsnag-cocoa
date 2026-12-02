@@ -44,7 +44,7 @@ static NSMutableDictionary<NSString *, NSValue *> *nameToFlag;
 // Items unlinked from g_list but not yet freed, as a crash-time reader may be on them. Guarded by g_lock. Chained
 // through `previous`, which readers never follow, so chaining changes nothing a reader can see.
 static struct bsg_feature_flag_list_item *g_retired;
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 // Length of g_retired, for BSGAtomicFeatureFlagStoreRetiredItemCount. Guarded by g_lock; freeing does not use it.
 static size_t g_retiredCount;
 #endif
@@ -92,7 +92,7 @@ static size_t g_retiredCount;
 static void BSGRetireItem(struct bsg_feature_flag_list_item *item) {
     item->previous = g_retired;
     g_retired = item;
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
     g_retiredCount++;
 #endif
 }
@@ -107,7 +107,7 @@ static void BSGFreeRetiredItemsIfNoReaders(void) {
         free(g_retired);
         g_retired = previous;
     }
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
     g_retiredCount = 0;
 #endif
 }
@@ -335,7 +335,7 @@ static void BSGRetireList(struct bsg_feature_flag_list_item *item) {
 
 @end
 
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 size_t BSGAtomicFeatureFlagStoreRetiredItemCount(void) {
     (void)[BSGAtomicFeatureFlagStore class]; // Makes sure that g_lock exists
     @synchronized (g_lock) {

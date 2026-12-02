@@ -197,7 +197,7 @@
 @property (nonatomic) NSString *directory;
 @end
 
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 // Simulated protection class per path; absent paths have none
 static NSMutableDictionary<NSString *, NSString *> *gSimulatedProtection;
 // The paths and classes passed to SimulatedSetProtection
@@ -294,14 +294,14 @@ static BOOL IsMarked(int fd) {
 }
 
 - (void)tearDown {
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
     [self stopSimulatingProtection];
 #endif
     [NSFileManager.defaultManager removeItemAtPath:self.directory error:nil];
     [super tearDown];
 }
 
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 - (void)simulateProtection {
     gSimulatedDirectory = self.directory;
     gSimulatedProtection = [NSMutableDictionary dictionary];
@@ -332,7 +332,7 @@ static BOOL IsMarked(int fd) {
 
 #pragma mark Simulated protection classes
 
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 - (void)testOnlyCompleteIsChanged {
     [self simulateProtection];
     NSString *path = [self.directory stringByAppendingPathComponent:@"file"];
@@ -515,7 +515,7 @@ static BOOL IsMarked(int fd) {
 
 #pragma mark Real files
 
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 - (void)testFileRemovedBeforeItIsReopenedCanBeOpenedAgain {
     [self simulateProtection];
     NSString *path = [self.directory stringByAppendingPathComponent:@"file"];
@@ -650,7 +650,7 @@ static int BSGLowestFreeDescriptor(void) {
 #pragma mark Creating files
 
 // The error that FailingCreateFile fails with
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 static int gCreateFileErrno;
 
 static BOOL FailingCreateFile(__unused NSString *path) {
@@ -716,7 +716,7 @@ static BOOL FailingCreateFile(__unused NSString *path) {
     XCTAssertFalse([NSFileManager.defaultManager fileExistsAtPath:missing]);
 }
 
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 - (void)testCreateFileFailsWhenTheFileCannotBeCreated {
     // A locked device, where the file would have NSFileProtectionComplete
     gCreateFileErrno = EPERM;
@@ -809,7 +809,7 @@ static BOOL FailingCreateFile(__unused NSString *path) {
 
 #pragma mark Protection class of new files
 
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 /// A subdirectory of the test's directory, so its simulated class applies.
 - (NSString *)subdirectoryWithSimulatedProtection:(nullable NSString *)protection {
     NSString *subdirectory = [self.directory stringByAppendingPathComponent:@"subdirectory"];
@@ -880,7 +880,7 @@ static BOOL FailingCreateFile(__unused NSString *path) {
     XCTAssertFalse([NSFileManager.defaultManager fileExistsAtPath:missing]);
 }
 
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 - (void)testDefaultProtectionFunctionsReadAndChangeARealFile {
     // Checks the replaced functions against a real file. Unlike Complete, CompleteUntilFirstUserAuthentication and
     // CompleteUnlessOpen can be set while locked, so this runs on locked or headless hosts; reading Complete is left to

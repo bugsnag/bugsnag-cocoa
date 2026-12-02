@@ -47,7 +47,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 @end
 
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 
 #pragma mark - For unit tests only (debug builds)
 
