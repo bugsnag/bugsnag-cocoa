@@ -30,6 +30,7 @@
 
 - (NSURLSessionUploadTask *)uploadTaskWithRequest:(NSURLRequest *)request fromData:(NSData *)bodyData
                                 completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))completionHandler {
+    self.lastRequest = request;
     URLSessionUploadTaskMock *task = [[URLSessionUploadTaskMock alloc] init];
     task.mock = ^{ completionHandler(self->_data, self->_response, self->_error); };
     return task;
