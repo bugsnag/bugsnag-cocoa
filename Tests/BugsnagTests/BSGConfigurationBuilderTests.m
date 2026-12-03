@@ -273,6 +273,94 @@
     XCTAssertEqualObjects(@"https://sessions.bugsnag.com", config.endpoints.sessions);
 }
 
+- (void)testDecodeEndpointsWithoutConfigurationTurnsRemoteConfigOffForCustomNotify {
+    BugsnagConfiguration *config = BSGConfigurationWithOptions(@{
+            @"apiKey": DUMMY_APIKEY_32CHAR_1,
+            @"endpoints": @{
+                    @"notify": @"https://notify.example.com",
+                    @"sessions": @"https://sessions.example.com",
+            },
+    });
+    XCTAssertEqualObjects(@"https://config.bugsnag.com/error-config", config.endpoints.configuration);
+    XCTAssertNil(config.configurationURL);
+    XCTAssertNil(((BugsnagConfiguration *)[config copy]).configurationURL, @"Bugsnag.start uses a copy");
+}
+
+- (void)testDecodeEndpointsConfigurationIsUsedForCustomNotify {
+    BugsnagConfiguration *config = BSGConfigurationWithOptions(@{
+            @"apiKey": DUMMY_APIKEY_32CHAR_1,
+            @"endpoints": @{
+                    @"notify": @"https://notify.example.com",
+                    @"sessions": @"https://sessions.example.com",
+                    @"configuration": @"https://config.example.com/error-config",
+            },
+    });
+    XCTAssertEqualObjects(@"https://notify.example.com", config.endpoints.notify);
+    XCTAssertEqualObjects(@"https://sessions.example.com", config.endpoints.sessions);
+    XCTAssertEqualObjects([NSURL URLWithString:@"https://config.example.com/error-config"], config.configurationURL);
+    // Bugsnag.start uses a copy of the configuration.
+    XCTAssertEqualObjects([NSURL URLWithString:@"https://config.example.com/error-config"],
+                          ((BugsnagConfiguration *)[config copy]).configurationURL);
+}
+
+- (void)testDecodeEndpointsMalformedConfigurationTurnsRemoteConfigOffWhenStarted {
+    BugsnagConfiguration *config = BSGConfigurationWithOptions(@{
+            @"apiKey": DUMMY_APIKEY_32CHAR_1,
+            @"endpoints": @{
+                    @"notify": @"https://notify.example.com",
+                    @"configuration": @"not a url",
+            },
+    });
+    // Bugsnag.start copies the configuration, which drops a configuration endpoint that is not a valid URL.
+    XCTAssertNil(((BugsnagConfiguration *)[config copy]).configurationURL);
+}
+
+- (void)testDecodeEndpointsHostedConfigurationIsKeptOnForCustomNotify {
+    BugsnagConfiguration *config = BSGConfigurationWithOptions(@{
+            @"apiKey": DUMMY_APIKEY_32CHAR_1,
+            @"endpoints": @{
+                    @"notify": @"https://notify.example.com",
+                    @"configuration": @"https://config.bugsnag.com/error-config",
+            },
+    });
+    XCTAssertEqualObjects([NSURL URLWithString:@"https://config.bugsnag.com/error-config"], config.configurationURL);
+}
+
+- (void)testDecodeEndpointsEmptyConfigurationTurnsRemoteConfigOff {
+    BugsnagConfiguration *config = BSGConfigurationWithOptions(@{
+            @"apiKey": DUMMY_APIKEY_32CHAR_1,
+            @"endpoints": @{@"configuration": @""},
+    });
+    XCTAssertEqualObjects(@"https://notify.bugsnag.com", config.endpoints.notify);
+    XCTAssertNil(config.configurationURL);
+}
+
+- (void)testDecodeEndpointsConfigurationInvalidTypeIsIgnored {
+    BugsnagConfiguration *config = BSGConfigurationWithOptions(@{
+            @"apiKey": DUMMY_APIKEY_32CHAR_1,
+            @"endpoints": @{
+                    @"notify": @"https://notify.example.com",
+                    @"configuration": @42,
+            },
+    });
+    XCTAssertEqualObjects(@"https://config.bugsnag.com/error-config", config.endpoints.configuration);
+    XCTAssertNil(config.configurationURL);
+
+    config = BSGConfigurationWithOptions(@{
+            @"apiKey": DUMMY_APIKEY_32CHAR_1,
+            @"endpoints": @{@"configuration": [NSNull null]},
+    });
+    XCTAssertEqualObjects([NSURL URLWithString:@"https://config.bugsnag.com/error-config"], config.configurationURL);
+}
+
+- (void)testDecodeEndpointsHostedNotifyKeepsRemoteConfigOn {
+    BugsnagConfiguration *config = BSGConfigurationWithOptions(@{
+            @"apiKey": DUMMY_APIKEY_32CHAR_1,
+            @"endpoints": @{@"sessions": @"https://sessions.example.com"},
+    });
+    XCTAssertEqualObjects([NSURL URLWithString:@"https://config.bugsnag.com/error-config"], config.configurationURL);
+}
+
 - (void)testDecodeEndpointsOnlySessionsSet {
     BugsnagConfiguration *config = BSGConfigurationWithOptions(@{
             @"apiKey": DUMMY_APIKEY_32CHAR_1,
