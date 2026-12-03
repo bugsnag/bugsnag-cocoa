@@ -35,6 +35,26 @@ typedef NS_ENUM(NSUInteger, BSGEventUploadOperationState) {
 
 @end
 
+/// Moves one event between the session's handled and unhandled counts after an OnSendError block changes
+/// `event.unhandled`, as `-[BugsnagClient notifyInternal:block:]` and `-[BugsnagEvent initWithKSCrashReport:]` count the
+/// event under its final value.
+static void BSGMoveSessionEventCount(BugsnagSession *_Nullable session, BOOL fromUnhandled) {
+    if (!session) {
+        return;
+    }
+    if (fromUnhandled) {
+        if (session.unhandledCount > 0) {
+            session.unhandledCount--;
+            session.handledCount++;
+        }
+    } else {
+        if (session.handledCount > 0) {
+            session.handledCount--;
+            session.unhandledCount++;
+        }
+    }
+}
+
 // MARK: -
 
 @implementation BSGEventUploadOperation
@@ -80,6 +100,10 @@ typedef NS_ENUM(NSUInteger, BSGEventUploadOperationState) {
     }
     
     NSDictionary *retryPayload = nil;
+    // The value before OnSendError runs decides which session count to move; the value the event was created with
+    // (which an onCrashHandler or OnError may already have overridden) decides whether it is still overridden.
+    BOOL unhandledBeforeOnSend = event.unhandled;
+    BOOL createdAsUnhandled = event.handledState.originalUnhandledValue;
     for (BugsnagOnSendErrorBlock block in configuration.onSendBlocks) {
         @try {
             if (!retryPayload) {
@@ -95,7 +119,14 @@ typedef NS_ENUM(NSUInteger, BSGEventUploadOperationState) {
             bsg_log_err(@"Ignoring exception thrown by onSend callback: %@", exception);
         }
     }
-    
+    if (event.unhandled != unhandledBeforeOnSend) {
+        // Cleared when a callback restores the value the event was created with.
+        event.handledState.unhandledOverridden = event.unhandled != createdAsUnhandled;
+        // Only this event's copy of the session counts can be corrected; events from the same session that were
+        // already sent, and the session tracker's running totals, are not changed.
+        BSGMoveSessionEventCount(event.session, unhandledBeforeOnSend);
+    }
+
     NSDictionary *eventPayload;
     @try {
         [event truncateStrings:configuration.maxStringValueLength];
