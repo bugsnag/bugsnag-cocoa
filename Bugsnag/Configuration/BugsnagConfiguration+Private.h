@@ -7,11 +7,27 @@
 //
 
 #import "BSGDefines.h"
+#import "BugsnagEndpointConfiguration.h"
 #import "BugsnagInternals.h"
 
 @class BugsnagNotifier;
 
 NS_ASSUME_NONNULL_BEGIN
+
+@interface BugsnagEndpointConfiguration ()
+
+/// NO while `configuration` still has its default value (the hosted service); YES once the app has set it, to any
+/// value including the hosted URL. When events go to the app's own servers (an On-Premise or proxied setup), remote
+/// config is only fetched when the app set it, so its API key, app and device details are not sent to the hosted
+/// service by default (see -[BugsnagConfiguration configurationURL]).
+@property (nonatomic) BOOL configurationIsExplicit;
+
+/// Whether events go to a Bugsnag-hosted notify host (Bugsnag or Hub). Only the host is compared, ignoring case,
+/// scheme, path and a trailing slash, so a hosted app that spells the default URL differently is not treated as
+/// On-Premise. Unlike `isCustom`, the sessions endpoint is ignored: an app can blank it to stop sending sessions.
+@property (readonly, nonatomic) BOOL notifiesHostedService;
+
+@end
 
 
 @interface BugsnagConfiguration ()
