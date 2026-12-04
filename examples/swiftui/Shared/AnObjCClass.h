@@ -26,5 +26,6 @@
 - (void)corruptSomeMemory;
 - (void)accessInvalidMemoryAddress;
 - (void)throwCxxException;
+- (void)violateMachPortGuard;
 
 @end

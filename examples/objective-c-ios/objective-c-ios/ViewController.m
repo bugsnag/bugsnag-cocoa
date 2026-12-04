@@ -10,6 +10,7 @@
 #import "OutOfMemoryController.h"
 #import "CxxException.h"
 #import <Bugsnag/Bugsnag.h>
+#import <mach/mach.h>
 #import <pthread.h>
 #import <stdlib.h>
 
@@ -79,6 +80,24 @@
  */
 - (IBAction)generateMachException:(id)sender {
     *(int *)0xdeadbeef = 0;
+}
+
+/**
+ This method causes an EXC_GUARD Mach exception: it creates a Mach port protected by a guard value, then destroys it with the wrong guard value. The kernel raises EXC_GUARD (GUARD_TYPE_MACH_PORT, kGUARD_EXC_DESTROY) and terminates the app. Upon reopening the app the event should appear on your Bugsnag dashboard as "EXC_GUARD" with the message "GUARD_TYPE_MACH_PORT violation: kGUARD_EXC_DESTROY".
+
+ The OS only delivers this exception to the app on iOS/iPadOS 17.0 or earlier, or when Developer Mode is enabled (always the case when running from Xcode). On iOS 17.1+ with Developer Mode off (TestFlight / App Store installs) the app is killed without notice and no event is sent.
+ */
+- (IBAction)generateGuardException:(id)sender {
+    mach_port_options_t options = {0};
+    options.flags = MPO_CONTEXT_AS_GUARD | MPO_STRICT;
+    mach_port_t port = MACH_PORT_NULL;
+    kern_return_t kr = mach_port_construct(mach_task_self(), &options, (mach_port_context_t)0x1234, &port);
+    if (kr != KERN_SUCCESS) {
+        NSLog(@"mach_port_construct failed: %s", mach_error_string(kr));
+        return;
+    }
+    // Destroying the port with the wrong guard value violates the guard.
+    mach_port_destruct(mach_task_self(), port, 0, (mach_port_context_t)0x9999);
 }
 
 /**

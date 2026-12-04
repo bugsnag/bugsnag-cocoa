@@ -1547,9 +1547,13 @@
 		E1F3943330406F4D00D512BA /* KSCrashSentry_CPPException_Tests.mm in Sources */ = {isa = PBXBuildFile; fileRef = E1F3943030406F1400D512BA /* KSCrashSentry_CPPException_Tests.mm */; };
 		E1F3943430406F4D00D512BA /* KSCrashSentry_CPPException_Tests.mm in Sources */ = {isa = PBXBuildFile; fileRef = E1F3943030406F1400D512BA /* KSCrashSentry_CPPException_Tests.mm */; };
 		E1F394363040707B00D512BA /* BSG_KSCrashSentry_CPPException_Private.h in Headers */ = {isa = PBXBuildFile; fileRef = E1F394353040707700D512BA /* BSG_KSCrashSentry_CPPException_Private.h */; };
+		653BE0C31BB00080721B86D7 /* BSG_KSCrashSentry_MachException_Private.h in Headers */ = {isa = PBXBuildFile; fileRef = ECB260101A272EB2312E68B2 /* BSG_KSCrashSentry_MachException_Private.h */; };
 		E1F394373040707B00D512BA /* BSG_KSCrashSentry_CPPException_Private.h in Headers */ = {isa = PBXBuildFile; fileRef = E1F394353040707700D512BA /* BSG_KSCrashSentry_CPPException_Private.h */; };
+		BAF9940DEC5B94923FAFEDE2 /* BSG_KSCrashSentry_MachException_Private.h in Headers */ = {isa = PBXBuildFile; fileRef = ECB260101A272EB2312E68B2 /* BSG_KSCrashSentry_MachException_Private.h */; };
 		E1F394383040707B00D512BA /* BSG_KSCrashSentry_CPPException_Private.h in Headers */ = {isa = PBXBuildFile; fileRef = E1F394353040707700D512BA /* BSG_KSCrashSentry_CPPException_Private.h */; };
+		35455652D0CA70E4DEFE4253 /* BSG_KSCrashSentry_MachException_Private.h in Headers */ = {isa = PBXBuildFile; fileRef = ECB260101A272EB2312E68B2 /* BSG_KSCrashSentry_MachException_Private.h */; };
 		E1F394393040707B00D512BA /* BSG_KSCrashSentry_CPPException_Private.h in Headers */ = {isa = PBXBuildFile; fileRef = E1F394353040707700D512BA /* BSG_KSCrashSentry_CPPException_Private.h */; };
+		BDE9886FAB5EB07D9C86DB2C /* BSG_KSCrashSentry_MachException_Private.h in Headers */ = {isa = PBXBuildFile; fileRef = ECB260101A272EB2312E68B2 /* BSG_KSCrashSentry_MachException_Private.h */; };
 		E2454B8C0EE0FB8E2AF21CED /* BSGPersistentFeatureFlagStoreStressTests.m in Sources */ = {isa = PBXBuildFile; fileRef = 561469EF1A7DB4607CEDE9F7 /* BSGPersistentFeatureFlagStoreStressTests.m */; };
 		E701FA9F2490EF4A008D842F /* BugsnagApiValidationTest.m in Sources */ = {isa = PBXBuildFile; fileRef = E701FA9E2490EF4A008D842F /* BugsnagApiValidationTest.m */; };
 		E701FAA02490EF4A008D842F /* BugsnagApiValidationTest.m in Sources */ = {isa = PBXBuildFile; fileRef = E701FA9E2490EF4A008D842F /* BugsnagApiValidationTest.m */; };
@@ -2119,6 +2123,7 @@
 		E1F1677F2F655D76002B14C0 /* BSGLoadConfigTests.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = BSGLoadConfigTests.m; sourceTree = "<group>"; };
 		E1F3943030406F1400D512BA /* KSCrashSentry_CPPException_Tests.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = KSCrashSentry_CPPException_Tests.mm; sourceTree = "<group>"; };
 		E1F394353040707700D512BA /* BSG_KSCrashSentry_CPPException_Private.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = BSG_KSCrashSentry_CPPException_Private.h; sourceTree = "<group>"; };
+		ECB260101A272EB2312E68B2 /* BSG_KSCrashSentry_MachException_Private.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = BSG_KSCrashSentry_MachException_Private.h; sourceTree = "<group>"; };
 		E31ECBE867A1BD6CE0C7DCE4 /* BSGLegacyJSONFeatureFlagStore.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = BSGLegacyJSONFeatureFlagStore.m; sourceTree = "<group>"; };
 		E701FA9E2490EF4A008D842F /* BugsnagApiValidationTest.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = BugsnagApiValidationTest.m; sourceTree = "<group>"; };
 		E701FAA62490EF77008D842F /* ClientApiValidationTest.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = ClientApiValidationTest.m; sourceTree = "<group>"; };
@@ -2391,6 +2396,7 @@
 				008969422486DAD000DC48C2 /* BSG_KSCrashSentry_CPPException.mm */,
 				008969432486DAD000DC48C2 /* BSG_KSCrashSentry_MachException.c */,
 				0089693C2486DAD000DC48C2 /* BSG_KSCrashSentry_MachException.h */,
+				ECB260101A272EB2312E68B2 /* BSG_KSCrashSentry_MachException_Private.h */,
 				008969442486DAD000DC48C2 /* BSG_KSCrashSentry_NSException.h */,
 				0089693B2486DAD000DC48C2 /* BSG_KSCrashSentry_NSException.m */,
 				0089693D2486DAD000DC48C2 /* BSG_KSCrashSentry_Private.h */,
@@ -3062,6 +3068,7 @@
 				3A700AA224A63ADC0068CD1B /* BugsnagPlugin.h in Headers */,
 				3A700AA324A63ADC0068CD1B /* BugsnagDevice.h in Headers */,
 				E1F394393040707B00D512BA /* BSG_KSCrashSentry_CPPException_Private.h in Headers */,
+				BDE9886FAB5EB07D9C86DB2C /* BSG_KSCrashSentry_MachException_Private.h in Headers */,
 				3A700AA424A63ADC0068CD1B /* BugsnagApp.h in Headers */,
 				3A700AA524A63ADC0068CD1B /* BugsnagError.h in Headers */,
 				969EE10D2E7A9DC200600F63 /* BSG_KSCxaThrowSwapper.h in Headers */,
@@ -3194,6 +3201,7 @@
 				96828B012F0A9F1F0020821F /* BSGIndexPathNode.h in Headers */,
 				96A143982E7D8746009138C3 /* BSGAllEventsDiscardRule.h in Headers */,
 				E1F394363040707B00D512BA /* BSG_KSCrashSentry_CPPException_Private.h in Headers */,
+				653BE0C31BB00080721B86D7 /* BSG_KSCrashSentry_MachException_Private.h in Headers */,
 				3A700AAE24A63CFD0068CD1B /* BSG_KSCrashReportWriter.h in Headers */,
 				3A700AAF24A63CFD0068CD1B /* BugsnagErrorTypes.h in Headers */,
 				969EE1092E7A9DC200600F63 /* BSG_KSCxaThrowSwapper.h in Headers */,
@@ -3340,6 +3348,7 @@
 				96828AB32F0A9F1F0020821F /* BSGIndexPathNode.h in Headers */,
 				96A143992E7D8746009138C3 /* BSGAllEventsDiscardRule.h in Headers */,
 				E1F394383040707B00D512BA /* BSG_KSCrashSentry_CPPException_Private.h in Headers */,
+				35455652D0CA70E4DEFE4253 /* BSG_KSCrashSentry_MachException_Private.h in Headers */,
 				3A700AC224A63D110068CD1B /* BSG_KSCrashReportWriter.h in Headers */,
 				3A700AC324A63D110068CD1B /* BugsnagErrorTypes.h in Headers */,
 				969EE1082E7A9DC200600F63 /* BSG_KSCxaThrowSwapper.h in Headers */,
@@ -3476,6 +3485,7 @@
 				96828B532F0AB6620020821F /* BSGJsonDataExtractorFactory.h in Headers */,
 				96828B542F0AB6620020821F /* BSGSimplePathExtractor.h in Headers */,
 				E1F394373040707B00D512BA /* BSG_KSCrashSentry_CPPException_Private.h in Headers */,
+				BAF9940DEC5B94923FAFEDE2 /* BSG_KSCrashSentry_MachException_Private.h in Headers */,
 				CBBDE919280068560070DCD3 /* BugsnagSystemState.h in Headers */,
 				CBBDE98D2800698F0070DCD3 /* BSG_KSCrashReportFields.h in Headers */,
 				01FF490928BF8B7B001F817B /* BugsnagInternals.h in Headers */,

@@ -41,6 +41,7 @@ class ViewController: UITableViewController {
                 Row(title: "Uncaught Objective-C Exception") { $0.generateUncaughtException() },
                 Row(title: "POSIX Signal") { $0.generatePOSIXSignal() },
                 Row(title: "Mach exception") { $0.generateMachException() },
+                Row(title: "EXC_GUARD (Mach port guard)") { $0.generateGuardException() },
                 Row(title: "Memory Corruption") { $0.generateMemoryCorruption() },
                 Row(title: "Stack Overflow") { $0.generateStackOverflow() },
                 Row(title: "Swift Precondition Failure") { $0.generateAssertionFailure() },
@@ -97,6 +98,11 @@ class ViewController: UITableViewController {
     
     func generateMachException() {
         AnObjCClass().accessInvalidMemoryAddress()
+    }
+
+    // Reported only on iOS/iPadOS 17.0 or earlier, or with Developer Mode on. See AnObjCClass.violateMachPortGuard.
+    func generateGuardException() {
+        AnObjCClass().violateMachPortGuard()
     }
 
     func generateStackOverflow() {
