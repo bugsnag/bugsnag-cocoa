@@ -8,6 +8,22 @@ Changelog
 * Capture fatal `EXC_GUARD` Mach exceptions (for example closing a guarded file descriptor or destroying a guarded Mach port). They are reported as `EXC_GUARD` with the guard type, flavor, target and stack trace. Virtual-memory guards and optional Mach port guards are reported when the app's guard policy (`task_exc_guard_behavior`) makes them fatal. Requires `enabledErrorTypes.machExceptions` (enabled by default). Terminations the operating system performs without notifying the app cannot be captured in-process.
 [#1989](https://github.com/bugsnag/bugsnag-cocoa/pull/1989)
 
+## 7.1.0 (2026-11-27)
+
+### Enhancements
+
+* Feature flags for Out Of Memory and thermal kill events are now saved in one binary file instead of one JSON file per flag, making flag changes and `Bugsnag.start()` much faster; flags from earlier versions are migrated automatically.
+  [#1974](https://github.com/bugsnag/bugsnag-cocoa/pull/1974)
+
+### Bug Fixes
+
+* Fixed Out Of Memory and thermal kill events not being detected after the device was locked.
+  [#1982](https://github.com/bugsnag/bugsnag-cocoa/pull/1982)
+
+* Fixed feature flags being duplicated or reordered when added again, and invalid crash reports caused by flags that
+  cannot be converted to JSON.
+  [#1983](https://github.com/bugsnag/bugsnag-cocoa/pull/1983)
+
 ## 7.0.0 (2026-11-06)
 
 ### Enhancements
