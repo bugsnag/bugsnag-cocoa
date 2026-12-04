@@ -28,6 +28,10 @@ struct Examples: View {
                 Button("Uncaught Objective-C Exception", action: generateUncaughtException)
                 Button("POSIX Signal", action: generatePOSIXSignal)
                 Button("Mach exception", action: generateMachException)
+                #if !os(tvOS)
+                // Not captured on tvOS: Bugsnag has no Mach exception handler there.
+                Button("EXC_GUARD (Mach port guard)", action: generateGuardException)
+                #endif
                 Button("Memory Corruption", action: generateMemoryCorruption)
                 Button("Stack Overflow", action: generateStackOverflow)
                 Button("Swift Precondition Failure", action: generateAssertionFailure)
@@ -76,6 +80,11 @@ func generatePOSIXSignal() {
 
 func generateMachException() {
     AnObjCClass().accessInvalidMemoryAddress()
+}
+
+// Reported only on iOS/iPadOS 17.0 or earlier, or with Developer Mode on. See AnObjCClass.violateMachPortGuard.
+func generateGuardException() {
+    AnObjCClass().violateMachPortGuard()
 }
 
 func generateStackOverflow() {

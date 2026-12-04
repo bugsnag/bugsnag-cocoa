@@ -30,6 +30,7 @@
 #import "BSG_KSMach.h"
 #import "BSG_KSMachApple.h"
 #import "BSGDefines.h"
+#import "BSG_KSCrashSentry_MachException_Private.h"
 
 #import <mach/mach_time.h>
 #import <sys/sysctl.h>
@@ -577,6 +578,210 @@ extern bool bsg_ksmachexc_i_hasTaskExceptionHandler(task_t task, exception_mask_
         task_set_exception_ports(task, masks[i], ports[i], behaviors[i], flavors[i]);
     }
     mach_port_destruct(task, port, -1, 0);
+}
+
+#pragma mark - Recording decision
+
+static int bsgTestIsFatalGuardCalls;
+
+static bool BSGTestAlwaysFatalGuard(int64_t code) {
+    (void)code;
+    bsgTestIsFatalGuardCalls++;
+    return true;
+}
+
+static bool BSGTestNeverFatalGuard(int64_t code) {
+    (void)code;
+    bsgTestIsFatalGuardCalls++;
+    return false;
+}
+
+- (void)testShouldRecordException {
+    const int64_t fd = GUARD_CODE(BSG_GUARD_TYPE_FD, 1 /* kGUARD_EXC_CLOSE */, 3);
+    const int64_t vm = GUARD_CODE(BSG_GUARD_TYPE_VIRT_MEMORY, 1 /* kGUARD_EXC_DEALLOC_GAP */, 0);
+
+    // Other exception types are always recorded, without asking about guards.
+    bsgTestIsFatalGuardCalls = 0;
+    XCTAssertTrue(bsg_ksmachexc_i_shouldRecordException(EXC_BAD_ACCESS, 2, KERN_INVALID_ADDRESS, BSGTestNeverFatalGuard));
+    XCTAssertTrue(bsg_ksmachexc_i_shouldRecordException(EXC_BREAKPOINT, 2, 1, BSGTestNeverFatalGuard));
+    XCTAssertTrue(bsg_ksmachexc_i_shouldRecordException(EXC_CRASH, 0, 0, BSGTestNeverFatalGuard));
+    XCTAssertEqual(bsgTestIsFatalGuardCalls, 0);
+
+    // A guard is recorded only if the kernel terminates the process for it.
+    XCTAssertTrue(bsg_ksmachexc_i_shouldRecordException(EXC_GUARD, 2, fd, BSGTestAlwaysFatalGuard));
+    XCTAssertFalse(bsg_ksmachexc_i_shouldRecordException(EXC_GUARD, 2, vm, BSGTestNeverFatalGuard));
+
+    // A guard without a code can't be classified, so it is passed through.
+    bsgTestIsFatalGuardCalls = 0;
+    XCTAssertFalse(bsg_ksmachexc_i_shouldRecordException(EXC_GUARD, 0, fd, BSGTestAlwaysFatalGuard));
+    XCTAssertEqual(bsgTestIsFatalGuardCalls, 0);
+
+    // With the production classifier: fd guards are always fatal, unknown types never are.
+    XCTAssertTrue(bsg_ksmachexc_i_shouldRecordException(EXC_GUARD, 2, fd, bsg_ksmachguardIsFatal));
+    XCTAssertFalse(bsg_ksmachexc_i_shouldRecordException(EXC_GUARD, 2, GUARD_CODE(7, 1, 1), bsg_ksmachguardIsFatal));
+    XCTAssertFalse(bsg_ksmachexc_i_shouldRecordException(EXC_GUARD, 2, GUARD_CODE(BSG_GUARD_TYPE_USER, 1, 1), bsg_ksmachguardIsFatal));
+}
+
+#pragma mark - Receiving exception messages
+
+/// The request a kernel sends for EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES
+/// (mach_exception_raise, mach_exc.defs).
+#pragma pack(4)
+typedef struct {
+    mach_msg_header_t header;
+    mach_msg_body_t body;
+    mach_msg_port_descriptor_t thread;
+    mach_msg_port_descriptor_t task;
+    NDR_record_t NDR;
+    exception_type_t exception;
+    mach_msg_type_number_t codeCount;
+    int64_t code[2];
+} BSGTestExceptionRequest;
+#pragma pack()
+
+/// Sends an exception request to port, as the kernel would, asking for the
+/// reply on replyPort. thread and task are sent as the faulting thread and task
+/// (the handler only passes them on or releases them, so any send right works).
+static kern_return_t BSGTestSendExceptionRequest(mach_port_t port, mach_port_t replyPort,
+                                                 mach_port_t thread, mach_port_t task,
+                                                 exception_type_t exception,
+                                                 int64_t code, int64_t subcode) {
+    BSGTestExceptionRequest request;
+    memset(&request, 0, sizeof(request));
+    request.header.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE) | MACH_MSGH_BITS_COMPLEX;
+    request.header.msgh_remote_port = port;
+    request.header.msgh_local_port = replyPort;
+    request.header.msgh_size = sizeof(request);
+    request.header.msgh_id = 2405; // mach_exception_raise
+    request.body.msgh_descriptor_count = 2;
+    request.thread.name = thread;
+    request.thread.disposition = MACH_MSG_TYPE_COPY_SEND;
+    request.thread.type = MACH_MSG_PORT_DESCRIPTOR;
+    request.task.name = task;
+    request.task.disposition = MACH_MSG_TYPE_COPY_SEND;
+    request.task.type = MACH_MSG_PORT_DESCRIPTOR;
+    request.NDR = NDR_record;
+    request.exception = exception;
+    request.codeCount = 2;
+    request.code[0] = code;
+    request.code[1] = subcode;
+    return mach_msg(&request.header, MACH_SEND_MSG, sizeof(request), 0,
+                    MACH_PORT_NULL, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
+}
+
+static mach_port_t BSGTestAllocatePort(BOOL withSendRight) {
+    mach_port_t port = MACH_PORT_NULL;
+    if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &port) != KERN_SUCCESS) {
+        return MACH_PORT_NULL;
+    }
+    if (withSendRight) {
+        mach_port_insert_right(mach_task_self(), port, port, MACH_MSG_TYPE_MAKE_SEND);
+    }
+    return port;
+}
+
+static mach_port_urefs_t BSGTestSendRefs(mach_port_t name) {
+    mach_port_urefs_t refs = 0;
+    mach_port_get_refs(mach_task_self(), name, MACH_PORT_RIGHT_SEND, &refs);
+    return refs;
+}
+
+- (void)testReceiveOnePassesNonFatalGuardBack {
+    const task_t task = mach_task_self();
+    const mach_port_t port = BSGTestAllocatePort(YES);
+    const mach_port_t replyPort = BSGTestAllocatePort(NO);
+    // Stand-ins for the faulting thread and task. Real thread/task ports would
+    // work too, but other code can change their reference counts at any time.
+    const mach_port_t thread = BSGTestAllocatePort(YES);
+    const mach_port_t taskPort = BSGTestAllocatePort(YES);
+    XCTAssertNotEqual(port, MACH_PORT_NULL);
+    XCTAssertNotEqual(replyPort, MACH_PORT_NULL);
+    XCTAssertNotEqual(thread, MACH_PORT_NULL);
+    XCTAssertNotEqual(taskPort, MACH_PORT_NULL);
+    const mach_port_urefs_t threadRefs = BSGTestSendRefs(thread);
+    const mach_port_urefs_t taskRefs = BSGTestSendRefs(taskPort);
+
+    const int64_t vm = GUARD_CODE(BSG_GUARD_TYPE_VIRT_MEMORY, 1 /* kGUARD_EXC_DEALLOC_GAP */, 0);
+    XCTAssertEqual(BSGTestSendExceptionRequest(port, replyPort, thread, taskPort, EXC_GUARD, vm, 0x1021dc000), KERN_SUCCESS);
+
+    MachExceptionMessage message;
+    memset(&message, 0, sizeof(message));
+    XCTAssertEqual(bsg_ksmachexc_i_receiveOne(port, &message, BSGTestNeverFatalGuard), BSGMachReceivePassedThrough);
+
+    // The kernel gets "not handled", so it carries on as it would without us.
+    struct {
+        MachReplyMessage reply;
+        mach_msg_trailer_t trailer;
+    } reply;
+    memset(&reply, 0, sizeof(reply));
+    XCTAssertEqual(mach_msg(&reply.reply.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof(reply),
+                            replyPort, 1000, MACH_PORT_NULL), MACH_MSG_SUCCESS);
+    XCTAssertEqual(reply.reply.header.msgh_id, 2505);
+    XCTAssertEqual(reply.reply.returnCode, KERN_FAILURE);
+
+    // The thread and task rights carried by the request were released.
+    XCTAssertEqual(BSGTestSendRefs(thread), threadRefs);
+    XCTAssertEqual(BSGTestSendRefs(taskPort), taskRefs);
+    // The message must not be replied to again.
+    XCTAssertEqual(message.header.msgh_remote_port, (mach_port_t)MACH_PORT_NULL);
+
+    mach_port_destruct(task, thread, -1, 0);
+    mach_port_destruct(task, taskPort, -1, 0);
+    mach_port_destruct(task, port, -1, 0);
+    mach_port_destruct(task, replyPort, 0, 0);
+}
+
+- (void)testReceiveOneKeepsFatalGuard {
+    const task_t task = mach_task_self();
+    const mach_port_t port = BSGTestAllocatePort(YES);
+    const mach_port_t replyPort = BSGTestAllocatePort(NO);
+    const mach_port_t thread = BSGTestAllocatePort(YES);
+    const mach_port_t taskPort = BSGTestAllocatePort(YES);
+
+    const int64_t fd = GUARD_CODE(BSG_GUARD_TYPE_FD, 1 /* kGUARD_EXC_CLOSE */, 3);
+    XCTAssertEqual(BSGTestSendExceptionRequest(port, replyPort, thread, taskPort, EXC_GUARD, fd, 0xfeedfacecafef00d), KERN_SUCCESS);
+
+    MachExceptionMessage message;
+    memset(&message, 0, sizeof(message));
+    XCTAssertEqual(bsg_ksmachexc_i_receiveOne(port, &message, BSGTestAlwaysFatalGuard), BSGMachReceiveShouldRecord);
+    XCTAssertEqual(message.exception, EXC_GUARD);
+    XCTAssertEqual(message.codeCount, 2U);
+    XCTAssertEqual(message.code[0], fd);
+    XCTAssertEqual(message.code[1], (int64_t)0xfeedfacecafef00d);
+
+    // No reply yet: the crash is recorded first, then the handler replies.
+    mach_msg_header_t none;
+    memset(&none, 0, sizeof(none));
+    XCTAssertEqual(mach_msg(&none, MACH_RCV_MSG | MACH_RCV_TIMEOUT | MACH_RCV_LARGE, 0, sizeof(none),
+                            replyPort, 0, MACH_PORT_NULL), MACH_RCV_TIMED_OUT);
+
+    mach_msg_destroy(&message.header);
+    mach_port_destruct(task, thread, -1, 0);
+    mach_port_destruct(task, taskPort, -1, 0);
+    mach_port_destruct(task, port, -1, 0);
+    mach_port_destruct(task, replyPort, 0, 0);
+}
+
+- (void)testReceiveOneKeepsOtherExceptions {
+    const task_t task = mach_task_self();
+    const mach_port_t port = BSGTestAllocatePort(YES);
+    const mach_port_t replyPort = BSGTestAllocatePort(NO);
+    const mach_port_t thread = BSGTestAllocatePort(YES);
+    const mach_port_t taskPort = BSGTestAllocatePort(YES);
+
+    XCTAssertEqual(BSGTestSendExceptionRequest(port, replyPort, thread, taskPort, EXC_BAD_ACCESS, KERN_INVALID_ADDRESS, 0xdeadbeef), KERN_SUCCESS);
+
+    MachExceptionMessage message;
+    memset(&message, 0, sizeof(message));
+    // Even a classifier that calls every guard non-fatal must not affect other types.
+    XCTAssertEqual(bsg_ksmachexc_i_receiveOne(port, &message, BSGTestNeverFatalGuard), BSGMachReceiveShouldRecord);
+    XCTAssertEqual(message.exception, EXC_BAD_ACCESS);
+
+    mach_msg_destroy(&message.header);
+    mach_port_destruct(task, thread, -1, 0);
+    mach_port_destruct(task, taskPort, -1, 0);
+    mach_port_destruct(task, port, -1, 0);
+    mach_port_destruct(task, replyPort, 0, 0);
 }
 
 #endif

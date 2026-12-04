@@ -29,6 +29,7 @@
 #if BSG_HAVE_MACH_EXCEPTIONS
 
 #include "BSG_KSCrashSentry_MachException.h"
+#include "BSG_KSCrashSentry_MachException_Private.h"
 
 //#define BSG_KSLogger_LocalLevel TRACE
 #include "BSG_KSLogger.h"
@@ -57,46 +58,8 @@
 #pragma mark - Types -
 // ============================================================================
 
-/** A mach exception message (according to ux_exception.c, xnu-1699.22.81).
- */
-#pragma pack(4)
-typedef struct {
-    /** Mach header. */
-    mach_msg_header_t header;
-
-    // Start of the kernel processed data.
-
-    /** Basic message body data. */
-    mach_msg_body_t body;
-
-    /** The thread that raised the exception. */
-    mach_msg_port_descriptor_t thread;
-
-    /** The task that raised the exception. */
-    mach_msg_port_descriptor_t task;
-
-    // End of the kernel processed data.
-
-    /** Network Data Representation. */
-    NDR_record_t NDR;
-
-    /** The exception that was raised. */
-    exception_type_t exception;
-
-    /** The number of codes. */
-    mach_msg_type_number_t codeCount;
-
-    /** Exception code and subcode. */
-    // ux_exception.c defines this as mach_exception_data_t for some reason.
-    // But it's not actually a pointer; it's an embedded array.
-    // On 32-bit systems, only the lower 32 bits of the code and subcode
-    // are valid.
-    mach_exception_data_type_t code[0];
-
-    /** Padding to avoid RCV_TOO_LARGE. */
-    char padding[512];
-} MachExceptionMessage;
-#pragma pack()
+// MachExceptionMessage and MachReplyMessage are defined in
+// BSG_KSCrashSentry_MachException_Private.h.
 
 // With MACH_EXCEPTION_CODES the kernel sends 64-bit codes immediately after
 // codeCount, with 4-byte packing (the mach_exc.defs MIG request layout).
@@ -107,21 +70,6 @@ _Static_assert(offsetof(MachExceptionMessage, code) ==
                    offsetof(MachExceptionMessage, codeCount) +
                        sizeof(mach_msg_type_number_t),
                "Mach exception codes must directly follow codeCount");
-
-/** A mach reply message (according to ux_exception.c, xnu-1699.22.81).
- */
-#pragma pack(4)
-typedef struct {
-    /** Mach header. */
-    mach_msg_header_t header;
-
-    /** Network Data Representation. */
-    NDR_record_t NDR;
-
-    /** Return code. */
-    kern_return_t returnCode;
-} MachReplyMessage;
-#pragma pack()
 
 // ============================================================================
 #pragma mark - Globals -
@@ -241,20 +189,6 @@ bool bsg_ksmachexc_i_hasTaskExceptionHandler(const task_t task,
     return found;
 }
 
-/** Whether an exception message is an EXC_GUARD that the kernel may deliver
- * without terminating the process (or whose fatality is unknown). Recording
- * one as a crash would produce a false report and leave the app running with
- * its crash handlers uninstalled.
- */
-bool bsg_ksmachexc_i_isNonFatalGuard(const MachExceptionMessage *const message) {
-#ifdef EXC_GUARD
-    return message->exception == EXC_GUARD &&
-           (message->codeCount < 1 || !bsg_ksmachguardIsFatal(message->code[0]));
-#else
-    return false;
-#endif
-}
-
 /** Build the header of a reply to an exception request, the way a MIG server
  * does: it only moves the send-once reply right. Copying the request header
  * would also move a send right for our exception port (the request's local
@@ -307,6 +241,42 @@ void bsg_ksmachexc_i_passThrough(MachExceptionMessage *const message) {
     memset(message, 0, sizeof(*message));
 }
 
+bool bsg_ksmachexc_i_shouldRecordException(const exception_type_t exception,
+                                           const mach_msg_type_number_t codeCount,
+                                           const int64_t code,
+                                           bool (*const isFatalGuard)(int64_t code)) {
+#ifdef EXC_GUARD
+    if (exception == EXC_GUARD) {
+        return codeCount >= 1 && isFatalGuard(code);
+    }
+#endif
+    return true;
+}
+
+BSGMachReceiveResult bsg_ksmachexc_i_receiveOne(const mach_port_t port,
+                                                MachExceptionMessage *const message,
+                                                bool (*const isFatalGuard)(int64_t code)) {
+    const mach_msg_return_t result = mach_msg(
+        &message->header, MACH_RCV_MSG, 0, sizeof(*message), port,
+        MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
+    if (result != MACH_MSG_SUCCESS) {
+        BSG_KSLOG_ERROR("mach_msg: %d", result);
+        return BSGMachReceiveFailed;
+    }
+
+    if (!bsg_ksmachexc_i_shouldRecordException(message->exception,
+                                               message->codeCount,
+                                               message->code[0],
+                                               isFatalGuard)) {
+        BSG_KSLOG_DEBUG("Ignoring non-fatal EXC_GUARD code 0x%llx",
+                        message->code[0]);
+        bsg_ksmachexc_i_passThrough(message);
+        return BSGMachReceivePassedThrough;
+    }
+
+    return BSGMachReceiveShouldRecord;
+}
+
 // ============================================================================
 #pragma mark - Handler -
 // ============================================================================
@@ -327,25 +297,13 @@ void *ksmachexc_i_handleExceptions(void *const userData) {
 
     while (bsg_g_installed) {
         BSG_KSLOG_DEBUG("Waiting for mach exception");
-
-        // Wait for a message.
-        mach_msg_return_t result = mach_msg(
-            &exceptionMessage.header, MACH_RCV_MSG, 0, sizeof(exceptionMessage),
-            bsg_g_exceptionPort, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
-        if (result != MACH_MSG_SUCCESS) {
-            // Loop and try again on failure.
-            BSG_KSLOG_ERROR("mach_msg: %d", result);
-            continue;
+        // Waits for a message. Retries on receive failure; guards the kernel
+        // does not terminate the process for are passed back to it.
+        if (bsg_ksmachexc_i_receiveOne(bsg_g_exceptionPort, &exceptionMessage,
+                                       bsg_ksmachguardIsFatal) ==
+            BSGMachReceiveShouldRecord) {
+            break;
         }
-
-        if (bsg_ksmachexc_i_isNonFatalGuard(&exceptionMessage)) {
-            BSG_KSLOG_DEBUG("Ignoring non-fatal EXC_GUARD code 0x%llx",
-                            exceptionMessage.code[0]);
-            bsg_ksmachexc_i_passThrough(&exceptionMessage);
-            continue;
-        }
-
-        break;
     }
 
     BSG_KSLOG_DEBUG("Trapped mach exception code 0x%llx, subcode 0x%llx",
