@@ -4,15 +4,19 @@
 //
 
 #import <XCTest/XCTest.h>
+#import <unistd.h>
 #import "BugsnagConfiguration+Private.h"
 #import "BugsnagTestConstants.h"
 #import "BSGRemoteConfigHandler.h"
 #import "BSGRemoteConfigService.h"
 #import "BSGRemoteConfigStore.h"
+#import "BugsnagApiClient.h"
 #import "BSGFileLocations.h"
 #import "BSGEventDiscardProcessor.h"
 #import "BSGEventDiscardRulesetSource.h"
 #import "BSGEventDiscardRuleFactory.h"
+#import "BugsnagEndpointConfiguration.h"
+#import <CommonCrypto/CommonDigest.h>
 
 static NSString * const BSGLegacyRemoteConfigCooldownPreference = @"com.bugsnag.remote-config.cooldown-until";
 static NSString * const BSGLegacyRemoteConfigExpiryRefreshAttemptPreference = @"com.bugsnag.remote-config.expiry-refresh-attempt";
@@ -21,6 +25,8 @@ static NSTimeInterval const Minute = 60;
 /// The build every test handler runs as, unless a test changes it.
 static NSString * const BSGTestBundleVersion = @"100";
 static NSTimeInterval const Hour = 60 * 60;
+// A SmartBear Hub API key (same value as BugsnagConfigurationTests).
+static NSString * const BSGTestHubApiKey = @"00000abcdefabcdefabcdefabcdefabcd";
 
 @interface BSGTestRemoteConfigConfiguration : BugsnagConfiguration
 @property (nonatomic, strong) NSURL *testConfigurationURL;
@@ -31,18 +37,17 @@ static NSTimeInterval const Hour = 60 * 60;
 
 @interface BSGRecordingRemoteConfigService : BSGRemoteConfigService
 @property (nonatomic) NSUInteger requestCount;
-@property (nonatomic, strong) NSString *currentTag;
 @property (nonatomic, strong) BSGRemoteConfigServiceResponse *response;
 /// Returned in order before falling back to `response`.
 @property (nonatomic, strong) NSMutableArray<BSGRemoteConfigServiceResponse *> *queuedResponses;
-@property (nonatomic, strong) NSMutableArray *requestedTags;
+/// The ETag each request sent, or NSNull when it sent none.
+@property (nonatomic, strong) NSMutableArray *requestedETags;
 @end
 @implementation BSGRecordingRemoteConfigService
-- (void)loadRemoteConfigWithCurrentTag:(NSString *)tag completion:(BSGRemoteConfigServiceCompletion)completion {
+- (void)loadRemoteConfigWithETag:(NSString *)etag completion:(BSGRemoteConfigServiceCompletion)completion {
     self.requestCount++;
-    self.currentTag = tag;
-    if (!self.requestedTags) { self.requestedTags = [NSMutableArray array]; }
-    [self.requestedTags addObject:tag ?: [NSNull null]];
+    if (!self.requestedETags) { self.requestedETags = [NSMutableArray array]; }
+    [self.requestedETags addObject:etag ?: [NSNull null]];
     BSGRemoteConfigServiceResponse *response = self.response;
     if (self.queuedResponses.count > 0) {
         response = self.queuedResponses.firstObject;
@@ -56,7 +61,6 @@ static NSTimeInterval const Hour = 60 * 60;
 @property (nonatomic, strong) BSGRemoteConfiguration *configuration;
 @property (nonatomic, strong) NSDictionary *fetchStateJson;
 @property (nonatomic) BOOL shouldFailSave;
-@property (nonatomic) BOOL shouldFailExpiryUpdate;
 /// Every fetch state write fails, as on a full or read-only disk.
 @property (nonatomic) BOOL shouldFailFetchStateSave;
 /// Only writes that record an outcome fail; the write made before a request succeeds.
@@ -64,7 +68,10 @@ static NSTimeInterval const Hour = 60 * 60;
 @property (nonatomic) BOOL attemptWasPersistedBeforeRequest;
 @end
 @implementation BSGInMemoryRemoteConfigStore
-- (BSGRemoteConfiguration *)loadConfiguration { return self.configuration; }
+// Like reading the file: each load is a new object, so changing it does not change the stored copy.
+- (BSGRemoteConfiguration *)loadConfiguration {
+    return self.configuration ? [BSGRemoteConfiguration configFromJson:[self.configuration toJson]] : nil;
+}
 - (BSGRemoteConfiguration *)saveConfiguration:(BSGRemoteConfiguration *)configuration {
     if (self.shouldFailSave) {
         return nil;
@@ -73,24 +80,6 @@ static NSTimeInterval const Hour = 60 * 60;
     return configuration;
 }
 - (void)clear { self.configuration = nil; }
-- (BSGRemoteConfigExpiryUpdateResult)updateExpiryDate:(NSDate *)expiryDate
-                                     configurationTag:(NSString *)configurationTag
-                                        configuration:(BSGRemoteConfiguration *__autoreleasing *)revalidatedConfiguration {
-    *revalidatedConfiguration = nil;
-    if (!self.configuration) { return BSGRemoteConfigExpiryUpdateResultMissing; }
-    if (![self.configuration.configurationTag isEqualToString:configurationTag]) { return BSGRemoteConfigExpiryUpdateResultTagMismatch; }
-    if (self.shouldFailExpiryUpdate) {
-        // Like the real store: the stored copy keeps its old expiry, the returned one has the new expiry.
-        BSGRemoteConfiguration *revalidated = [BSGRemoteConfiguration configFromJson:[self.configuration toJson]];
-        revalidated.expiryDate = expiryDate;
-        *revalidatedConfiguration = revalidated;
-        return BSGRemoteConfigExpiryUpdateResultWriteFailed;
-    }
-    self.configuration.expiryDate = expiryDate;
-    self.configuration.fetchedAt = [NSDate date];
-    *revalidatedConfiguration = self.configuration;
-    return BSGRemoteConfigExpiryUpdateResultUpdated;
-}
 // Stored as JSON so each handler sees a fresh copy, as it would after a restart.
 - (BSGRemoteConfigFetchState *)loadFetchState { return [BSGRemoteConfigFetchState stateFromJson:self.fetchStateJson]; }
 - (BOOL)saveFetchState:(BSGRemoteConfigFetchState *)fetchState {
@@ -112,6 +101,8 @@ static NSTimeInterval const Hour = 60 * 60;
     BSGRemoteConfigFetchState *state = [BSGRemoteConfigFetchState new];
     state.appVersion = appVersion;
     state.bundleVersion = BSGTestBundleVersion;
+    // Written by this store's API key and configuration URL, as the handler would.
+    state.sourceIdentifier = [self configurationSourceIdentifier];
     state.fetchFailureCount = failureCount;
     state.nextAllowedFetchAt = nextAllowedFetchAt;
     state.attemptInProgress = attemptInProgress;
@@ -129,9 +120,20 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
 @interface BSGRemoteConfigHandler (LoadProtectionTesting)
 - (void)updateRemoteConfig;
 @property (nonatomic, copy) BOOL (^isDeviceOffline)(void);
-@property (nonatomic) NSTimeInterval networkLossGracePeriod;
 @property (nonatomic) BOOL isLoadingRemoteConfig;
 @property (nonatomic, strong) dispatch_queue_t completionQueue;
+@end
+
+/// Runs `beforeCompletion` with the request's number before the response is delivered, to change state
+/// while a request is in flight.
+@interface BSGHookedRemoteConfigService : BSGRecordingRemoteConfigService
+@property (nonatomic, copy) void (^beforeCompletion)(NSUInteger requestNumber);
+@end
+@implementation BSGHookedRemoteConfigService
+- (void)loadRemoteConfigWithETag:(NSString *)etag completion:(BSGRemoteConfigServiceCompletion)completion {
+    if (self.beforeCompletion) { self.beforeCompletion(self.requestCount + 1); }
+    [super loadRemoteConfigWithETag:etag completion:completion];
+}
 @end
 
 @interface BSGRemoteConfigLoadProtectionTests : XCTestCase
@@ -149,14 +151,14 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     [super tearDown];
 }
 - (BSGRemoteConfigHandler *)handlerWithService:(BSGRecordingRemoteConfigService *)service
-                                         store:(BSGInMemoryRemoteConfigStore *)store
+                                         store:(BSGRemoteConfigStore *)store
                               configurationURL:(NSURL *)configurationURL
                                     appVersion:(NSString *)appVersion {
     return [self handlerWithService:service store:store configurationURL:configurationURL
                          appVersion:appVersion firstFetchJitter:0];
 }
 - (BSGRemoteConfigHandler *)handlerWithService:(BSGRecordingRemoteConfigService *)service
-                                         store:(BSGInMemoryRemoteConfigStore *)store
+                                         store:(BSGRemoteConfigStore *)store
                               configurationURL:(NSURL *)configurationURL
                                     appVersion:(NSString *)appVersion
                               firstFetchJitter:(NSTimeInterval)firstFetchJitter {
@@ -175,7 +177,7 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     return handler;
 }
 - (BSGRemoteConfigHandler *)jitteredHandlerWithService:(BSGRecordingRemoteConfigService *)service
-                                                  store:(BSGInMemoryRemoteConfigStore *)store
+                                                  store:(BSGRemoteConfigStore *)store
                                        firstFetchJitter:(NSTimeInterval)firstFetchJitter {
     return [self handlerWithService:service store:store
                    configurationURL:[NSURL URLWithString:@"https://example.com/config"]
@@ -187,12 +189,12 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     [self waitForExpectations:@[expectation] timeout:seconds + 5];
 }
 - (BSGRemoteConfigHandler *)handlerWithService:(BSGRecordingRemoteConfigService *)service
-                                         store:(BSGInMemoryRemoteConfigStore *)store
+                                         store:(BSGRemoteConfigStore *)store
                               configurationURL:(NSURL *)configurationURL {
     return [self handlerWithService:service store:store configurationURL:configurationURL appVersion:@"1.0"];
 }
 - (BSGRemoteConfigHandler *)enabledHandlerWithService:(BSGRecordingRemoteConfigService *)service
-                                                 store:(BSGInMemoryRemoteConfigStore *)store {
+                                                 store:(BSGRemoteConfigStore *)store {
     return [self handlerWithService:service store:store configurationURL:[NSURL URLWithString:@"https://example.com/config"]];
 }
 - (void)waitForInitialization {
@@ -214,10 +216,10 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
 
 #pragma mark - Startup and trigger model
 
-- (void)testInitializeAndStartDoNotFetchRemoteConfig {
+- (void)testInitializeDoesNotFetchRemoteConfig {
     BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
     BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:[BSGInMemoryRemoteConfigStore new]];
-    [handler initialize]; [handler start];
+    [handler initialize];
     [self waitForInitialization];
     XCTAssertEqual(service.requestCount, 0);
 }
@@ -226,7 +228,7 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
     store.configuration = [BSGRemoteConfiguration configFromJson:@{} eTag:@"etag" expiryDate:[NSDate dateWithTimeIntervalSinceNow:60]];
     BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
-    XCTAssertEqual([handler currentConfiguration], store.configuration);
+    XCTAssertEqualObjects([handler currentConfiguration].configurationTag, @"etag");
     XCTAssertEqual(service.requestCount, 0);
 }
 - (void)testDisabledRemoteConfigDoesNotFetch {
@@ -369,29 +371,6 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     XCTAssertFalse([handler hasValidConfig]);
     XCTAssertEqual(store.fetchState.fetchFailureCount, 1);
 }
-- (void)testRetryAfterExtendsCooldown {
-    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
-    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
-    BSGRemoteConfigServiceResponse *response = BSGResponseWithType(BSGRemoteConfigServiceResponseTypeError);
-    response.retryAfter = 3 * Hour;
-    service.response = response;
-    NSDate *beforeRequest = [NSDate date];
-    [[self enabledHandlerWithService:service store:store] currentConfiguration];
-    NSDate *afterRequest = [NSDate date];
-    [self assertCooldownOfStore:store isBetween:3 * Hour and:3 * Hour since:beforeRequest until:afterRequest];
-}
-- (void)testRetryAfterIsCappedAt24Hours {
-    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
-    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
-    BSGRemoteConfigServiceResponse *response = BSGResponseWithType(BSGRemoteConfigServiceResponseTypeError);
-    response.retryAfter = 7 * 24 * Hour;
-    service.response = response;
-    NSDate *beforeRequest = [NSDate date];
-    [[self enabledHandlerWithService:service store:store] currentConfiguration];
-    NSDate *afterRequest = [NSDate date];
-    [self assertCooldownOfStore:store isBetween:24 * Hour and:24 * Hour since:beforeRequest until:afterRequest];
-}
-
 #pragma mark - Cooldown enforcement
 
 - (void)testCooldownSuppressesFetchAcrossRestart {
@@ -463,7 +442,6 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     BSGRecordingRemoteConfigService *secondService = [BSGRecordingRemoteConfigService new];
     [[self enabledHandlerWithService:secondService store:store] currentConfiguration];
     XCTAssertEqual(secondService.requestCount, 1);
-    XCTAssertEqualObjects(secondService.currentTag, @"etag");
 }
 - (void)testEmptyConfigResponseIsStoredAsValidConfig {
     BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
@@ -496,116 +474,183 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     XCTAssertEqual(store.fetchState.fetchFailureCount, 0);
 }
 
-#pragma mark - 304 revalidation
 
-- (void)testExpiredConfigUsesCachedETagFor304Revalidation {
+- (void)testConfigExpiringNowIsTreatedAsExpired {
+    // The rules apply only while the expiry is in the future: one that expires now no longer applies, and a new
+    // config is fetched.
     BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
-    store.configuration = [BSGRemoteConfiguration configFromJson:@{} eTag:@"cached-etag" expiryDate:[NSDate dateWithTimeIntervalSinceNow:-1]];
-    [store setFetchStateWithAppVersion:@"1.0" failureCount:2 nextAllowedFetchAt:[NSDate dateWithTimeIntervalSinceNow:-1] attemptInProgress:NO];
+    // Cached dates keep whole milliseconds, rounded to the nearest one, so an unrounded "now" can come back from
+    // the store up to half a millisecond in the future. Round it down so the expiry read back is never after now.
+    NSTimeInterval nowInMilliseconds = floor([NSDate date].timeIntervalSince1970 * 1000);
+    NSDate *now = [NSDate dateWithTimeIntervalSince1970:nowInMilliseconds / 1000];
+    BSGRemoteConfiguration *expiring = [BSGRemoteConfiguration configFromJson:@{@"discardRules": @[@{@"matchType": @"ALL"}]}
+                                                                         eTag:@"v1"
+                                                                   expiryDate:now];
+    expiring.fetchedAt = [NSDate dateWithTimeIntervalSinceNow:-Hour];
+    store.configuration = expiring;
     BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
-    BSGRemoteConfigServiceResponse *response = BSGResponseWithType(BSGRemoteConfigServiceResponseTypeNotModified);
-    response.configurationTag = @"cached-etag";
-    response.expiryDate = [NSDate dateWithTimeIntervalSinceNow:60];
-    service.response = response;
-    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
-
-    XCTAssertEqual([handler currentConfiguration], store.configuration);
-    XCTAssertEqualObjects(service.currentTag, @"cached-etag");
-    XCTAssertTrue([handler hasValidConfig]);
-    XCTAssertEqual(store.fetchState.fetchFailureCount, 0);
-    XCTAssertNil(store.fetchState.nextAllowedFetchAt);
-}
-- (void)test304RevalidationRetainsDiscardRules {
-    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
-    store.configuration = [BSGRemoteConfiguration configFromJson:@{
-        @"discardRules": @[@{@"matchType": @"ALL"}],
-    } eTag:@"cached-etag" expiryDate:[NSDate dateWithTimeIntervalSinceNow:-1]];
-
-    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
-    BSGRemoteConfigServiceResponse *response = BSGResponseWithType(BSGRemoteConfigServiceResponseTypeNotModified);
-    response.configurationTag = @"cached-etag";
-    response.expiryDate = [NSDate dateWithTimeIntervalSinceNow:60];
-    service.response = response;
-
-    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
-    BSGRemoteConfiguration *configuration = [handler currentConfiguration];
-    XCTAssertEqualObjects(service.currentTag, @"cached-etag");
-    XCTAssertEqual(configuration.discardRules.count, 1);
-    XCTAssertEqualObjects(configuration.discardRules.firstObject.matchType, @"ALL");
-    XCTAssertTrue([handler hasValidConfig]);
-}
-- (void)testMismatched304RetriesOnceWithoutETag {
-    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
-    store.configuration = [BSGRemoteConfiguration configFromJson:@{} eTag:@"cached-etag" expiryDate:[NSDate dateWithTimeIntervalSinceNow:-1]];
-    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
-    BSGRemoteConfigServiceResponse *notModified = BSGResponseWithType(BSGRemoteConfigServiceResponseTypeNotModified);
-    notModified.configurationTag = @"different-etag";
-    notModified.expiryDate = [NSDate dateWithTimeIntervalSinceNow:60];
-    BSGRemoteConfigServiceResponse *success = BSGResponseWithType(BSGRemoteConfigServiceResponseTypeSuccess);
-    success.configuration = [BSGRemoteConfiguration configFromJson:@{} eTag:@"different-etag" expiryDate:[NSDate dateWithTimeIntervalSinceNow:60]];
-    service.queuedResponses = [@[notModified, success] mutableCopy];
-    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
-
-    XCTAssertEqual([handler currentConfiguration], success.configuration);
-    XCTAssertEqual(service.requestCount, 2);
-    XCTAssertEqualObjects(service.requestedTags, (@[@"cached-etag", [NSNull null]]));
-    XCTAssertEqual(store.fetchState.fetchFailureCount, 0);
-    XCTAssertNil(store.fetchState.nextAllowedFetchAt);
-}
-- (void)testMismatched304RetryFailureBacksOffAfterOneRetry {
-    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
-    store.configuration = [BSGRemoteConfiguration configFromJson:@{} eTag:@"cached-etag" expiryDate:[NSDate dateWithTimeIntervalSinceNow:-1]];
-    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
-    BSGRemoteConfigServiceResponse *response = BSGResponseWithType(BSGRemoteConfigServiceResponseTypeNotModified);
-    response.configurationTag = @"different-etag";
-    response.expiryDate = [NSDate dateWithTimeIntervalSinceNow:60];
-    service.response = response;
+    service.response = BSGResponseWithType(BSGRemoteConfigServiceResponseTypeError);
     BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
 
     XCTAssertNil([handler currentConfiguration]);
+    XCTAssertFalse([handler hasValidConfig]);
+    XCTAssertEqual(service.requestCount, 1);
+}
+- (void)testFailedSaveOfANewConfigRemovesTheOutdatedCopySoARelaunchDoesNotApplyIt {
+    // v1 drops every event and has expired. The server replaces it with v2, which has no rules, but saving v2
+    // fails. The outdated v1 file is removed, so a relaunch fetches the current config.
+    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+    store.configuration = [self configFetchedAgo:24.5 * Hour expiringIn:-30 * Minute];
+    store.shouldFailSave = YES;
+    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
+    service.response = [self successResponseWithTag:@"v2"];
+    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
+    [handler currentConfiguration];
+    BSGRemoteConfiguration *current = [handler currentConfiguration];
+    XCTAssertEqualObjects(current.configurationTag, @"v2", @"v2 applies in memory");
+    XCTAssertEqual(current.discardRules.count, 0);
+    XCTAssertNil(store.configuration, @"the outdated v1 file is removed");
+    XCTAssertEqual(store.fetchState.fetchFailureCount, 0, @"the fetch itself succeeded");
+
+    BSGRecordingRemoteConfigService *relaunchService = [BSGRecordingRemoteConfigService new];
+    BSGRemoteConfigHandler *relaunched = [self enabledHandlerWithService:relaunchService store:store];
+    XCTAssertNil([relaunched currentConfiguration], @"no outdated rules apply after a relaunch");
+    XCTAssertEqual(relaunchService.requestCount, 1, @"the relaunch fetches the current config");
+}
+- (void)testFailedSaveAndFailedRemovalNeverApplyTheOutdatedCopyAgain {
+    // The real store with a read-only directory, where saving a file and removing one both fail. v1 has expired (a
+    // config is only fetched once it has), and the fetch brings v2: v2 applies for the rest of the run, but the
+    // outdated v1 file stays. It has expired, so a relaunch never applies its rules and fetches again.
+    XCTSkipIf(geteuid() == 0, @"File permissions do not stop root from writing or removing files");
+    BugsnagConfiguration *storeConfiguration = [[BugsnagConfiguration alloc] initWithApiKey:DUMMY_APIKEY_32CHAR_1];
+    storeConfiguration.appVersion = @"1.0";
+    storeConfiguration.bundleVersion = BSGTestBundleVersion;
+    BSGRemoteConfigStore *store = [BSGRemoteConfigStore storeWithLocations:[BSGFileLocations current]
+                                                             configuration:storeConfiguration];
+    [store clear];
+    [store clearFetchState];
+    XCTAssertNotNil([store saveConfiguration:[self configFetchedAgo:24.5 * Hour expiringIn:-30 * Minute]]);
+
+    NSString *directory = [BSGFileLocations current].remoteConfigurations;
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    XCTAssertTrue([fileManager setAttributes:@{NSFilePosixPermissions: @0555} ofItemAtPath:directory error:nil]);
+    [self addTeardownBlock:^{
+        [fileManager setAttributes:@{NSFilePosixPermissions: @0755} ofItemAtPath:directory error:nil];
+        [store clear];
+        [store clearFetchState];
+    }];
+
+    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
+    service.response = [self successResponseWithTag:@"v2"];
+    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
+    BSGRemoteConfiguration *current = [handler currentConfiguration];
+    XCTAssertEqualObjects(current.configurationTag, @"v2", @"v2 applies for the rest of the run");
+    XCTAssertEqual(current.discardRules.count, 0);
+    XCTAssertEqualObjects([store loadConfiguration].configurationTag, @"v1", @"the outdated file could not be removed");
+    XCTAssertEqual([store loadFetchState].fetchFailureCount, 0, @"the fetch itself succeeded");
+
+    // Relaunch: the expired v1 is never applied, and the current config is fetched again.
+    service.response = BSGResponseWithType(BSGRemoteConfigServiceResponseTypeError);
+    XCTAssertNil([[self enabledHandlerWithService:service store:store] currentConfiguration]);
     XCTAssertEqual(service.requestCount, 2);
-    XCTAssertNil(store.configuration);
-    XCTAssertEqual(store.fetchState.fetchFailureCount, 1);
-    XCTAssertNotNil(store.fetchState.nextAllowedFetchAt);
-    XCTAssertFalse(store.fetchState.attemptInProgress);
 }
-- (void)test304WithoutCachedConfigDoesNotRetry {
-    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
-    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
-    BSGRemoteConfigServiceResponse *response = BSGResponseWithType(BSGRemoteConfigServiceResponseTypeNotModified);
-    response.expiryDate = [NSDate dateWithTimeIntervalSinceNow:60];
-    service.response = response;
-    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
+#pragma mark - Expiry
 
-    // No ETag was sent, so a retry without one would be the same request.
-    XCTAssertNil([handler currentConfiguration]);
-    XCTAssertEqual(service.requestCount, 1);
-    XCTAssertEqual(store.fetchState.fetchFailureCount, 1);
-}
-- (void)test304WithExpiryWriteFailureKeepsConfigWithoutRetrying {
+- (void)testConfigCloseToItsExpiryIsNotRefreshed {
+    // There is no refresh before expiry: a config with seconds left keeps applying and is not fetched again.
     BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
-    store.configuration = [BSGRemoteConfiguration configFromJson:@{
-        @"discardRules": @[@{@"matchType": @"ALL"}],
-    } eTag:@"cached-etag" expiryDate:[NSDate dateWithTimeIntervalSinceNow:-1]];
-    store.shouldFailExpiryUpdate = YES;
+    store.configuration = [self configFetchedAgo:24 * Hour - 30 expiringIn:30];
     BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
-    BSGRemoteConfigServiceResponse *response = BSGResponseWithType(BSGRemoteConfigServiceResponseTypeNotModified);
-    response.configurationTag = @"cached-etag";
-    response.expiryDate = [NSDate dateWithTimeIntervalSinceNow:Hour];
-    service.response = response;
     BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
-
-    BSGRemoteConfiguration *configuration = [handler currentConfiguration];
-    XCTAssertEqualObjects(configuration.discardRules.firstObject.matchType, @"ALL");
-    XCTAssertEqualObjects(configuration.expiryDate, response.expiryDate);
+    XCTAssertEqual([handler currentConfiguration].discardRules.count, 1);
     XCTAssertTrue([handler hasValidConfig]);
-    // Only one request, and the cached config on disk is kept rather than cleared.
+    XCTAssertEqual(service.requestCount, 0);
+}
+- (void)testExpiredRulesDoNotApplyDuringTheCooldownAfterAFailedFetch {
+    // The expired config dropped every event. Its fetch fails: during the cooldown its rules do not apply (every
+    // error is sent) and no further request is made.
+    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+    store.configuration = [self configFetchedAgo:25 * Hour expiringIn:-Hour];
+    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
+    service.response = BSGResponseWithType(BSGRemoteConfigServiceResponseTypeError);
+    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
+    BSGEventDiscardRulesetSource *source =
+        [BSGEventDiscardRulesetSource sourceWithRemoteConfigHandler:handler
+                                                 discardRuleFactory:[BSGEventDiscardRuleFactory new]];
+
+    for (int error = 0; error < 3; error++) {
+        XCTAssertEqual([source currentRuleset].rules.count, 0);
+        XCTAssertNil([handler currentConfiguration]);
+    }
     XCTAssertEqual(service.requestCount, 1);
-    XCTAssertNotNil(store.configuration);
-    XCTAssertEqual(store.fetchState.fetchFailureCount, 0);
-    XCTAssertNil(store.fetchState.nextAllowedFetchAt);
+    XCTAssertEqual(store.fetchState.fetchFailureCount, 1);
+    XCTAssertGreaterThan(store.fetchState.nextAllowedFetchAt.timeIntervalSinceNow, 7 * Minute);
+}
+- (void)testRulesOfAnExpiredConfigDoNotApplyWhileItsReplacementIsFetched {
+    // The fetch after expiry is in flight (delayed by the jitter): errors meanwhile are sent without rules.
+    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+    store.configuration = [self configFetchedAgo:25 * Hour expiringIn:-Hour];
+    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
+    service.response = [self successResponseWithTag:@"v2"];
+    BSGRemoteConfigHandler *handler = [self jitteredHandlerWithService:service store:store firstFetchJitter:0.3];
+    XCTAssertNil([handler currentConfiguration]);
+    XCTAssertNil([handler currentConfiguration]);
+    XCTAssertEqual(service.requestCount, 0);
+    [self waitFor:0.6];
+    XCTAssertEqual(service.requestCount, 1);
+    XCTAssertEqualObjects([handler currentConfiguration].configurationTag, @"v2");
 }
 
+#pragma mark - Device clock corrections
+
+/// A config fetched while the device clock was `ahead` ahead (24 h lifetime), after the clock was corrected.
+- (BSGRemoteConfiguration *)configFetchedWithClockAheadBy:(NSTimeInterval)ahead {
+    return [self configFetchedAgo:-ahead expiringIn:ahead + 24 * Hour];
+}
+- (void)testConfigFetchedWhileTheClockWasAheadIsFetchedAgainNotAppliedForAYear {
+    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+    store.configuration = [self configFetchedWithClockAheadBy:365 * 24 * Hour];
+    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
+    service.response = [self successResponseWithTag:@"v2"];
+    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
+
+    // Its age is unknown, so it is treated as expired: its rules do not apply and a new config is fetched.
+    BSGRemoteConfiguration *current = [handler currentConfiguration];
+    XCTAssertEqual(service.requestCount, 1);
+    XCTAssertEqualObjects(current.configurationTag, @"v2");
+    XCTAssertEqual(current.discardRules.count, 0);
+    XCTAssertEqualWithAccuracy(current.fetchedAt.timeIntervalSinceNow, 0, 60);
+    XCTAssertTrue([handler hasValidConfig]);
+    XCTAssertEqual(store.fetchState.fetchFailureCount, 0);
+}
+- (void)testSmallClockCorrectionsAndAFullLifetimeDoNotInvalidateAConfig {
+    // A fetch time a little in the future (an NTP correction) is normal, and so is an expiry 30 days away: there is
+    // no maximum lifetime, so a long max-age is kept as the server sent it.
+    for (BSGRemoteConfiguration *config in @[[self configFetchedAgo:-2 * Minute expiringIn:24 * Hour],
+                                             [self configFetchedAgo:0 expiringIn:30 * 24 * Hour]]) {
+        BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+        store.configuration = config;
+        BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
+        BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
+        XCTAssertEqual([handler currentConfiguration].discardRules.count, 1);
+        XCTAssertTrue([handler hasValidConfig]);
+        XCTAssertEqual(service.requestCount, 0);
+    }
+}
+- (void)testConfigFetchedWhileTheClockWasAheadIsNotAppliedWhenItsFetchFails {
+    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+    store.configuration = [self configFetchedWithClockAheadBy:365 * 24 * Hour];
+    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
+    service.response = BSGResponseWithType(BSGRemoteConfigServiceResponseTypeError);
+    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
+
+    // Its age is unknown, so like an expired config its rules do not apply, and the failure backs off.
+    XCTAssertNil([handler currentConfiguration]);
+    XCTAssertFalse([handler hasValidConfig]);
+    XCTAssertNil([handler currentConfiguration]);
+    XCTAssertEqual(service.requestCount, 1, @"the backoff stops another request");
+    XCTAssertEqual(store.fetchState.fetchFailureCount, 1);
+}
 #pragma mark - Fetch state write failures
 
 - (void)testBackoffStillAppliesInMemoryWhenFetchStateCannotBeSaved {
@@ -706,36 +751,47 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
 
 #pragma mark - Network unavailable
 
-- (void)testNetworkUnavailableRetriesSoonWithoutAdvancingBackoff {
+- (void)testNoInternetErrorIsNotAFailureAndNeedsNoWait {
+    // The device looks online, but roaming or mobile data is off for the app: the request never reached the
+    // service, so no failure is counted, no cooldown or wait starts, and the backoff state is unchanged.
     BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
     [store setFetchStateWithAppVersion:@"1.0" failureCount:2 nextAllowedFetchAt:[NSDate dateWithTimeIntervalSinceNow:-1] attemptInProgress:NO];
     BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
     BSGRemoteConfigServiceResponse *response = BSGResponseWithType(BSGRemoteConfigServiceResponseTypeError);
     response.networkUnavailable = YES;
     service.response = response;
-    NSDate *beforeRequest = [NSDate date];
     [[self enabledHandlerWithService:service store:store] currentConfiguration];
-    NSDate *afterRequest = [NSDate date];
 
     XCTAssertEqual(service.requestCount, 1);
     XCTAssertEqual(store.fetchState.fetchFailureCount, 2);
     XCTAssertFalse(store.fetchState.attemptInProgress);
-    [self assertCooldownOfStore:store isBetween:5 * Minute and:5 * Minute since:beforeRequest until:afterRequest];
+    XCTAssertLessThanOrEqual(store.fetchState.nextAllowedFetchAt.timeIntervalSinceNow, 0, @"no wait starts");
 }
-- (void)testNetworkUnavailableCooldownSuppressesFetch {
+- (void)testNextErrorAfterANoInternetErrorFetchesAgain {
+    // Once the internet is back, the next error fetches straight away, in this run or after a relaunch.
     BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
-    BSGRecordingRemoteConfigService *firstService = [BSGRecordingRemoteConfigService new];
+    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
     BSGRemoteConfigServiceResponse *response = BSGResponseWithType(BSGRemoteConfigServiceResponseTypeError);
     response.networkUnavailable = YES;
-    firstService.response = response;
-    [[self enabledHandlerWithService:firstService store:store] currentConfiguration];
+    service.response = response;
+    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
+    XCTAssertNil([handler currentConfiguration]);
+    XCTAssertEqual(service.requestCount, 1);
 
-    BSGRecordingRemoteConfigService *secondService = [BSGRecordingRemoteConfigService new];
-    [[self enabledHandlerWithService:secondService store:store] currentConfiguration];
-    XCTAssertEqual(secondService.requestCount, 0);
+    service.response = [self successResponseWithTag:@"v1"];
+    XCTAssertEqualObjects([handler currentConfiguration].configurationTag, @"v1");
+    XCTAssertEqual(service.requestCount, 2);
     XCTAssertEqual(store.fetchState.fetchFailureCount, 0);
-}
 
+    BSGInMemoryRemoteConfigStore *relaunchStore = [BSGInMemoryRemoteConfigStore new];
+    BSGRecordingRemoteConfigService *firstService = [BSGRecordingRemoteConfigService new];
+    firstService.response = response;
+    [[self enabledHandlerWithService:firstService store:relaunchStore] currentConfiguration];
+    BSGRecordingRemoteConfigService *secondService = [BSGRecordingRemoteConfigService new];
+    [[self enabledHandlerWithService:secondService store:relaunchStore] currentConfiguration];
+    XCTAssertEqual(secondService.requestCount, 1);
+    XCTAssertEqual(relaunchStore.fetchState.fetchFailureCount, 0);
+}
 #pragma mark - Version scope
 
 - (void)testAppVersionChangeResetsBackoffState {
@@ -817,12 +873,14 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
 - (void)testFetchStateJsonRoundTrip {
     BSGRemoteConfigFetchState *state = [BSGRemoteConfigFetchState new];
     state.appVersion = @"2.1";
+    state.sourceIdentifier = @"0123456789abcdef";
     state.fetchFailureCount = 3;
     state.nextAllowedFetchAt = [NSDate dateWithTimeIntervalSince1970:1800000000];
     state.attemptInProgress = YES;
 
     BSGRemoteConfigFetchState *decoded = [BSGRemoteConfigFetchState stateFromJson:[state toJson]];
     XCTAssertEqualObjects(decoded.appVersion, @"2.1");
+    XCTAssertEqualObjects(decoded.sourceIdentifier, @"0123456789abcdef");
     XCTAssertEqual(decoded.fetchFailureCount, 3);
     XCTAssertEqualObjects(decoded.nextAllowedFetchAt, state.nextAllowedFetchAt);
     XCTAssertTrue(decoded.attemptInProgress);
@@ -848,11 +906,67 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     configuration.remoteConfigFirstFetchJitter = 3;
     XCTAssertEqual(((BugsnagConfiguration *)[configuration copy]).remoteConfigFirstFetchJitter, 3);
 }
-- (void)testMinimumLifetimeDefaultsToFifteenMinutesAndIsCopied {
+- (void)testShortLifetimePaddingDefaultsToSixtySecondsAndIsCopied {
     BugsnagConfiguration *configuration = [[BugsnagConfiguration alloc] initWithApiKey:DUMMY_APIKEY_32CHAR_1];
-    XCTAssertEqual(configuration.remoteConfigMinimumLifetime, 15 * Minute);
-    configuration.remoteConfigMinimumLifetime = 7;
-    XCTAssertEqual(((BugsnagConfiguration *)[configuration copy]).remoteConfigMinimumLifetime, 7);
+    XCTAssertEqual(configuration.remoteConfigShortLifetimePadding, 60);
+    configuration.remoteConfigShortLifetimePadding = 7;
+    XCTAssertEqual(((BugsnagConfiguration *)[configuration copy]).remoteConfigShortLifetimePadding, 7);
+}
+- (void)testUpdateIntervalAndToleranceDefaultAndAreCopied {
+    // Bugsnag.start copies the configuration, so values that are not copied silently revert to the defaults.
+    BugsnagConfiguration *configuration = [[BugsnagConfiguration alloc] initWithApiKey:DUMMY_APIKEY_32CHAR_1];
+    XCTAssertEqual(configuration.remoteConfigUpdateInterval, 24 * Hour);
+    XCTAssertEqual(configuration.remoteConfigUpdateTolerance, 2 * Hour);
+    configuration.remoteConfigUpdateInterval = 6 * Hour;
+    configuration.remoteConfigUpdateTolerance = 30 * Minute;
+    BugsnagConfiguration *copy = [configuration copy];
+    XCTAssertEqual(copy.remoteConfigUpdateInterval, 6 * Hour);
+    XCTAssertEqual(copy.remoteConfigUpdateTolerance, 30 * Minute);
+}
+- (void)testSettingTheApiKeyKeepsADisabledConfigurationEndpoint {
+    // startWithApiKey: and initWithApiKey: set the key after the endpoints may have been set. With the default
+    // notify and session endpoints the key used to replace every endpoint, turning remote config back on.
+    BugsnagConfiguration *configuration = [[BugsnagConfiguration alloc] initWithApiKey:DUMMY_APIKEY_32CHAR_1];
+    configuration.endpoints = [[BugsnagEndpointConfiguration alloc] initWithNotify:@"https://notify.bugsnag.com"
+                                                                          sessions:@"https://sessions.bugsnag.com"
+                                                                     configuration:nil];
+    XCTAssertNil(configuration.configurationURL);
+    configuration.apiKey = DUMMY_APIKEY_32CHAR_2;
+    XCTAssertNil(configuration.configurationURL, @"remote config stays disabled");
+    configuration.apiKey = BSGTestHubApiKey;
+    XCTAssertNil(configuration.configurationURL, @"also when a Hub key moves the notify and session endpoints");
+    XCTAssertEqualObjects(configuration.endpoints.notify, @"https://notify.bugsnag.smartbear.com");
+}
+- (void)testSettingTheApiKeyKeepsACustomConfigurationEndpoint {
+    BugsnagConfiguration *configuration = [[BugsnagConfiguration alloc] initWithApiKey:DUMMY_APIKEY_32CHAR_1];
+    configuration.endpoints = [[BugsnagEndpointConfiguration alloc] initWithNotify:@"https://notify.bugsnag.com"
+                                                                          sessions:@"https://sessions.bugsnag.com"
+                                                                     configuration:@"https://config.example.com/error-config"];
+    configuration.apiKey = BSGTestHubApiKey;
+    XCTAssertEqualObjects(configuration.endpoints.configuration, @"https://config.example.com/error-config");
+    XCTAssertEqualObjects(configuration.endpoints.sessions, @"https://sessions.bugsnag.smartbear.com");
+}
+- (void)testDiscardRulesAreRebuiltOnlyWhenTheConfigChanges {
+    // Rules are reused while the config is unchanged and rebuilt as soon as it is replaced. This is decided by a
+    // counter, not by comparing timestamps, so setting the device clock back cannot keep the old rules.
+    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+    store.configuration = [self configFetchedAgo:Hour expiringIn:23 * Hour];
+    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
+    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
+    BSGEventDiscardRulesetSource *source = [BSGEventDiscardRulesetSource sourceWithRemoteConfigHandler:handler
+                                                                                     discardRuleFactory:[BSGEventDiscardRuleFactory new]];
+    BSGEventDiscardRuleset *ruleset = [source currentRuleset];
+    // The first build loads the cached config, which changes the generation once; the next build is stable.
+    ruleset = [source currentRuleset];
+    XCTAssertEqual(ruleset.rules.count, 1);
+    XCTAssertTrue([source isRulesetValid:ruleset]);
+    [handler currentConfiguration];
+    XCTAssertTrue([source isRulesetValid:ruleset], @"reading the config does not change it");
+
+    service.response = [self successResponseWithTag:@"v2"];
+    [handler updateRemoteConfig];
+    XCTAssertFalse([source isRulesetValid:ruleset], @"the config was replaced");
+    XCTAssertEqual([source currentRuleset].rules.count, 0, @"the new config has no rules");
 }
 - (void)testConfigReadsAreSafeWhileFetchResultsArrive {
     BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
@@ -865,7 +979,7 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         while ([end timeIntervalSinceNow] > 0) {
             (void)[handler hasValidConfig];
-            (void)[handler lastConfigUpdateTime];
+            (void)[handler configurationGeneration];
         }
     });
     dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -915,16 +1029,6 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     XCTAssertEqual(service.requestCount, 0);
     [self waitFor:0.6];
     XCTAssertEqual(service.requestCount, 1);
-    XCTAssertEqualObjects(service.currentTag, @"expired-etag");
-}
-- (void)testRefreshBeforeExpiryIsNotDelayed {
-    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
-    BSGRemoteConfiguration *config = [BSGRemoteConfiguration configFromJson:@{} eTag:@"v1" expiryDate:[NSDate dateWithTimeIntervalSinceNow:30 * Minute]];
-    config.fetchedAt = [NSDate dateWithTimeIntervalSinceNow:-23.5 * Hour];
-    store.configuration = config;
-    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
-    [[self jitteredHandlerWithService:service store:store firstFetchJitter:60] currentConfiguration];
-    XCTAssertEqual(service.requestCount, 1);
 }
 - (void)testRetryAfterFailedFetchIsNotDelayed {
     BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
@@ -942,18 +1046,26 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
     BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:[BSGInMemoryRemoteConfigStore new]];
     [handler initialize];
-    [self waitForInitialization];
 
-    XCTAssertNil([[NSUserDefaults standardUserDefaults] objectForKey:BSGLegacyRemoteConfigCooldownPreference]);
-    XCTAssertNil([[NSUserDefaults standardUserDefaults] objectForKey:BSGLegacyRemoteConfigExpiryRefreshAttemptPreference]);
+    // initialize removes them on a background queue, which a busy machine can run late: wait until both are gone
+    // rather than for a fixed time.
+    NSPredicate *removed = [NSPredicate predicateWithBlock:^BOOL(id _Nullable object, NSDictionary *bindings) {
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        return ![defaults objectForKey:BSGLegacyRemoteConfigCooldownPreference] &&
+               ![defaults objectForKey:BSGLegacyRemoteConfigExpiryRefreshAttemptPreference];
+    }];
+    [self waitForExpectations:@[[[XCTNSPredicateExpectation alloc] initWithPredicate:removed object:nil]] timeout:5];
     XCTAssertEqual(service.requestCount, 0);
 }
 
 #pragma mark - Offline
 
 - (BSGRemoteConfigServiceResponse *)failureWithoutResponse {
+    return [self failureWithoutResponseWithCode:NSURLErrorNetworkConnectionLost];
+}
+- (BSGRemoteConfigServiceResponse *)failureWithoutResponseWithCode:(NSInteger)code {
     BSGRemoteConfigServiceResponse *response = BSGResponseWithType(BSGRemoteConfigServiceResponseTypeError);
-    response.failedWithoutResponse = YES;
+    response.error = [NSError errorWithDomain:NSURLErrorDomain code:code userInfo:nil];
     return response;
 }
 - (BSGRemoteConfigServiceResponse *)successResponseWithTag:(NSString *)tag {
@@ -1011,55 +1123,55 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     [self waitFor:0.6];
     XCTAssertEqual(service.requestCount, 1);
 }
-- (void)testNetworkLostDuringRequestDoesNotStartBackoff {
-    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
-    service.response = [self failureWithoutResponse];
-    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
-    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
-    handler.networkLossGracePeriod = 0.2;
-    __block BOOL offline = NO;
-    handler.isDeviceOffline = ^{ return offline; };
+- (void)testNetworkLostDuringRequestIsAFailureAndStartsTheCooldown {
+    // The request is sent while online; the phone then loses Wi-Fi before the answer arrives.
+    for (NSNumber *code in @[@(NSURLErrorNetworkConnectionLost), @(NSURLErrorTimedOut)]) {
+        BSGHookedRemoteConfigService *service = [BSGHookedRemoteConfigService new];
+        service.response = [self failureWithoutResponseWithCode:code.integerValue];
+        BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+        BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
+        __block BOOL offline = NO;
+        handler.isDeviceOffline = ^{ return offline; };
+        // Sent while online; Wi-Fi is lost before the answer arrives.
+        service.beforeCompletion = ^(NSUInteger requestNumber) { offline = YES; };
 
-    // The request fails while the device still looks online; the system reports the lost network just after.
-    [handler currentConfiguration];
-    offline = YES;
-    [self waitFor:0.5];
+        NSDate *beforeRequest = [NSDate date];
+        XCTAssertNil([handler currentConfiguration]);
+        XCTAssertEqual(service.requestCount, 1, @"%@", code);
+        XCTAssertEqual(store.fetchState.fetchFailureCount, 1, @"%@", code);
+        XCTAssertFalse(store.fetchState.attemptInProgress, @"%@", code);
+        XCTAssertFalse(handler.isLoadingRemoteConfig, @"%@", code);
+        [self assertCooldownOfStore:store isBetween:7.5 * Minute and:15 * Minute since:beforeRequest until:[NSDate date]];
 
-    XCTAssertEqual(service.requestCount, 1);
-    XCTAssertEqual(store.fetchState.fetchFailureCount, 0);
-    XCTAssertNil(store.fetchState.nextAllowedFetchAt);
-    XCTAssertFalse(store.fetchState.attemptInProgress);
-    XCTAssertFalse(handler.isLoadingRemoteConfig);
-
-    // Back online, the next error fetches straight away.
-    offline = NO;
-    service.response = [self successResponseWithTag:@"v1"];
-    XCTAssertEqualObjects([handler currentConfiguration].configurationTag, @"v1");
-    XCTAssertEqual(service.requestCount, 2);
+        // Back online, errors during the cooldown send no request.
+        offline = NO;
+        service.response = [self successResponseWithTag:@"v1"];
+        XCTAssertNil([handler currentConfiguration]);
+        XCTAssertEqual(service.requestCount, 1, @"%@", code);
+    }
 }
-- (void)testFailureWithoutResponseWhileStillOnlineStartsBackoffAfterReCheck {
-    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
-    service.response = [self failureWithoutResponse];
-    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
-    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
-    handler.networkLossGracePeriod = 0.2;
+- (void)testFailureWithoutResponseWhileStillOnlineStartsTheCooldownStraightAway {
+    for (NSNumber *code in @[@(NSURLErrorNetworkConnectionLost), @(NSURLErrorTimedOut), @(NSURLErrorCannotFindHost),
+                             @(NSURLErrorCannotConnectToHost)]) {
+        BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
+        service.response = [self failureWithoutResponseWithCode:code.integerValue];
+        BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+        BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
 
-    NSDate *beforeRequest = [NSDate date];
-    [handler currentConfiguration];
-    // Until the re-check, the attempt is still in progress, so further errors send no request.
-    [handler currentConfiguration];
-    XCTAssertEqual(service.requestCount, 1);
-    XCTAssertEqual(store.fetchState.fetchFailureCount, 0);
-    [self waitFor:0.5];
-
-    XCTAssertEqual(store.fetchState.fetchFailureCount, 1);
-    XCTAssertFalse(store.fetchState.attemptInProgress);
-    XCTAssertFalse(handler.isLoadingRemoteConfig);
-    [self assertCooldownOfStore:store isBetween:7.5 * Minute and:15 * Minute since:beforeRequest until:[NSDate date]];
+        NSDate *beforeRequest = [NSDate date];
+        [handler currentConfiguration];
+        // Recorded as soon as the request fails: no later re-check of the network.
+        XCTAssertEqual(store.fetchState.fetchFailureCount, 1, @"%@", code);
+        XCTAssertFalse(store.fetchState.attemptInProgress, @"%@", code);
+        XCTAssertFalse(handler.isLoadingRemoteConfig, @"%@", code);
+        [self assertCooldownOfStore:store isBetween:7.5 * Minute and:15 * Minute since:beforeRequest until:[NSDate date]];
+        [handler currentConfiguration];
+        XCTAssertEqual(service.requestCount, 1, @"%@: the cooldown stops another request", code);
+    }
 }
 - (void)testOfflineErrorCodeWhileDeviceIsOfflineStartsNoCooldown {
     BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
-    BSGRemoteConfigServiceResponse *response = [self failureWithoutResponse];
+    BSGRemoteConfigServiceResponse *response = [self failureWithoutResponseWithCode:NSURLErrorNotConnectedToInternet];
     response.networkUnavailable = YES;
     service.response = response;
     BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
@@ -1072,42 +1184,31 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
 
     XCTAssertEqual(service.requestCount, 1);
     XCTAssertEqual(store.fetchState.fetchFailureCount, 0);
-    // No wait is needed: no request is sent while offline, and the first error back online fetches.
+    // The request was never sent, so no wait: no request is sent while offline, and the first error back online fetches.
     XCTAssertNil(store.fetchState.nextAllowedFetchAt);
     XCTAssertFalse(store.fetchState.attemptInProgress);
     XCTAssertFalse(handler.isLoadingRemoteConfig);
 }
-
-- (void)testTimeoutThatEndsOfflineWaitsFiveMinutesWithoutCountingAFailure {
+- (void)testFlakyNetworkDropsDuringRequestsBackOff {
+    // A flaky network repeats "request sent, network drops, back online, error". The first drop starts the
+    // cooldown, so the following cycles send nothing.
     BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
-    BSGRemoteConfigServiceResponse *response = [self failureWithoutResponse];
-    response.error = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorTimedOut userInfo:nil];
-    service.response = response;
+    service.response = [self failureWithoutResponseWithCode:NSURLErrorNetworkConnectionLost];
     BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
     BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
-    // Online for the two checks before the request, offline once it has timed out.
-    __block NSUInteger checks = 0;
-    handler.isDeviceOffline = ^{ return (BOOL)(++checks > 2); };
+    __block BOOL offline = NO;
+    handler.isDeviceOffline = ^{ return offline; };
 
-    NSDate *beforeRequest = [NSDate date];
-    [handler currentConfiguration];
-    // The timed-out request may have reached a struggling service, so the next one waits.
-    XCTAssertEqual(store.fetchState.fetchFailureCount, 0);
-    [self assertCooldownOfStore:store isBetween:5 * Minute and:5 * Minute since:beforeRequest until:[NSDate date]];
-}
-- (void)testConnectionLostThatEndsOfflineNeedsNoWait {
-    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
-    BSGRemoteConfigServiceResponse *response = [self failureWithoutResponse];
-    response.error = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorNetworkConnectionLost userInfo:nil];
-    service.response = response;
-    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
-    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
-    __block NSUInteger checks = 0;
-    handler.isDeviceOffline = ^{ return (BOOL)(++checks > 2); };
-
-    [handler currentConfiguration];
-    XCTAssertEqual(store.fetchState.fetchFailureCount, 0);
-    XCTAssertNil(store.fetchState.nextAllowedFetchAt);
+    for (int cycle = 0; cycle < 5; cycle++) {
+        offline = NO;
+        [handler currentConfiguration];
+        offline = YES;
+        [handler currentConfiguration];
+    }
+    XCTAssertEqual(service.requestCount, 1);
+    XCTAssertEqual(store.fetchState.fetchFailureCount, 1);
+    XCTAssertFalse(store.fetchState.attemptInProgress);
+    XCTAssertFalse(handler.isLoadingRemoteConfig);
 }
 - (void)testFetchResultsAreHandledOnTheCompletionQueue {
     BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
@@ -1144,115 +1245,6 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     return config;
 }
 
-- (void)testConfigIsRefreshedDuringItsLastHourWhileStillApplied {
-    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
-    BSGRemoteConfigServiceResponse *notModified = BSGResponseWithType(BSGRemoteConfigServiceResponseTypeNotModified);
-    notModified.configurationTag = @"v1";
-    notModified.expiryDate = [NSDate dateWithTimeIntervalSinceNow:24 * Hour];
-    service.response = notModified;
-    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
-    store.configuration = [self configFetchedAgo:23.5 * Hour expiringIn:30 * Minute];
-    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
-
-    BSGRemoteConfiguration *config = [handler currentConfiguration];
-    XCTAssertEqual(config.discardRules.count, 1);
-    XCTAssertEqual(service.requestCount, 1);
-    XCTAssertEqualObjects(service.currentTag, @"v1");
-    XCTAssertGreaterThan([config.expiryDate timeIntervalSinceNow], 23 * Hour);
-
-    // Refreshed, so later errors send no request.
-    [handler currentConfiguration];
-    XCTAssertEqual(service.requestCount, 1);
-}
-- (void)testRefreshStartsWhileRulesBuiltFromValidConfigAreReused {
-    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
-    BSGRemoteConfigServiceResponse *notModified = BSGResponseWithType(BSGRemoteConfigServiceResponseTypeNotModified);
-    notModified.configurationTag = @"v1";
-    notModified.expiryDate = [NSDate dateWithTimeIntervalSinceNow:24 * Hour];
-    service.response = notModified;
-    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
-    store.configuration = [self configFetchedAgo:22 * Hour expiringIn:2 * Hour];
-    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
-    BSGEventDiscardProcessor *processor = [BSGEventDiscardProcessor new];
-    processor.source = [BSGEventDiscardRulesetSource sourceWithRemoteConfigHandler:handler
-                                                                discardRuleFactory:[BSGEventDiscardRuleFactory new]];
-    NSDictionary *event = @{@"exceptions": @[@{@"errorClass": @"Error"}]};
-
-    // Two hours left: the rules are built once and then reused for each event, with no request.
-    XCTAssertTrue([processor shouldDiscardEvent:event]);
-    XCTAssertTrue([processor shouldDiscardEvent:event]);
-    XCTAssertEqual(service.requestCount, 0);
-
-    // The app keeps running into the config's last hour.
-    store.configuration.expiryDate = [NSDate dateWithTimeIntervalSinceNow:30 * Minute];
-    XCTAssertTrue([processor shouldDiscardEvent:event]);
-    XCTAssertEqual(service.requestCount, 1);
-    XCTAssertGreaterThan([store.configuration.expiryDate timeIntervalSinceNow], 23 * Hour);
-
-    // Refreshed: later events reuse the rules again without a request.
-    XCTAssertTrue([processor shouldDiscardEvent:event]);
-    XCTAssertEqual(service.requestCount, 1);
-}
-- (void)testConfigWithMoreThanAnHourLeftIsNotRefreshed {
-    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
-    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
-    store.configuration = [self configFetchedAgo:21 * Hour expiringIn:3 * Hour];
-    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
-
-    XCTAssertEqual([handler currentConfiguration].discardRules.count, 1);
-    XCTAssertEqual(service.requestCount, 0);
-}
-- (void)testShortLivedConfigIsRefreshedInItsLastTenPercent {
-    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
-    service.response = [self successResponseWithTag:@"v2"];
-    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
-    // A 100 s lifetime: refreshed in its last 10 s, not in its last hour.
-    store.configuration = [self configFetchedAgo:50 expiringIn:50];
-    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
-    [handler currentConfiguration];
-    XCTAssertEqual(service.requestCount, 0);
-
-    store.configuration = [self configFetchedAgo:95 expiringIn:5];
-    handler = [self enabledHandlerWithService:service store:store];
-    [handler currentConfiguration];
-    XCTAssertEqual(service.requestCount, 1);
-}
-- (void)testConfigWithoutFetchTimeIsNotRefreshedEarly {
-    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
-    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
-    // Cached by an SDK that did not record the fetch time: used until it expires, as before.
-    store.configuration = [BSGRemoteConfiguration configFromJson:@{} eTag:@"v1" expiryDate:[NSDate dateWithTimeIntervalSinceNow:30 * Minute]];
-    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
-
-    XCTAssertNotNil([handler currentConfiguration]);
-    XCTAssertEqual(service.requestCount, 0);
-}
-- (void)testFailedEarlyRefreshKeepsCurrentRulesAndBacksOff {
-    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
-    service.response = BSGResponseWithType(BSGRemoteConfigServiceResponseTypeError);
-    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
-    store.configuration = [self configFetchedAgo:23.5 * Hour expiringIn:30 * Minute];
-    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
-
-    XCTAssertEqual([handler currentConfiguration].discardRules.count, 1);
-    XCTAssertEqual(service.requestCount, 1);
-    XCTAssertEqual(store.fetchState.fetchFailureCount, 1);
-
-    // The rules still apply, and the cooldown stops another refresh.
-    XCTAssertEqual([handler currentConfiguration].discardRules.count, 1);
-    XCTAssertEqual(service.requestCount, 1);
-}
-- (void)testEarlyRefreshIsSkippedWhileOffline {
-    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
-    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
-    store.configuration = [self configFetchedAgo:23.5 * Hour expiringIn:30 * Minute];
-    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
-    handler.isDeviceOffline = ^{ return YES; };
-
-    XCTAssertEqual([handler currentConfiguration].discardRules.count, 1);
-    XCTAssertEqual(service.requestCount, 0);
-    XCTAssertNil(store.fetchState.nextAllowedFetchAt);
-}
 - (void)testSuccessfulFetchRecordsFetchTime {
     BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
     service.response = [self successResponseWithTag:@"v1"];
@@ -1270,6 +1262,7 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     BSGRemoteConfigFetchState *state = [BSGRemoteConfigFetchState new];
     state.appVersion = @"1.0";
     state.bundleVersion = @"99";
+    state.sourceIdentifier = [store configurationSourceIdentifier];
     state.fetchFailureCount = 4;
     state.nextAllowedFetchAt = [NSDate dateWithTimeIntervalSinceNow:12 * Hour];
     store.fetchStateJson = [state toJson];
@@ -1293,6 +1286,56 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     XCTAssertEqual(service.requestCount, 0);
     XCTAssertEqual(store.fetchState.fetchFailureCount, 2);
 }
+- (void)testBackoffStateFromAnotherApiKeyOrConfigurationURLIsReset {
+    // A cooldown earned under another API key or configuration URL (or a mistyped URL that has since been
+    // corrected) must not delay this one's fetch: the cached config was already scoped away, so without a fetch
+    // errors would be sent without discard rules for up to a day.
+    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+    [store setFetchStateWithAppVersion:@"1.0" failureCount:4 nextAllowedFetchAt:[NSDate dateWithTimeIntervalSinceNow:12 * Hour] attemptInProgress:NO];
+    NSMutableDictionary *json = [store.fetchStateJson mutableCopy];
+    json[@"sourceIdentifier"] = @"0123456789abcdef";
+    store.fetchStateJson = json;
+    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
+    service.response = [self successResponseWithTag:@"v1"];
+    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
+
+    XCTAssertNotNil([handler currentConfiguration]);
+    XCTAssertEqual(service.requestCount, 1);
+    XCTAssertEqual(store.fetchState.fetchFailureCount, 0);
+    XCTAssertEqualObjects(store.fetchState.sourceIdentifier, [store configurationSourceIdentifier]);
+}
+- (void)testBackoffStateWithoutASourceIsReset {
+    // State written before it was scoped to the API key and configuration URL names no source, so it is not
+    // known to be this one's.
+    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+    [store setFetchStateWithAppVersion:@"1.0" failureCount:4 nextAllowedFetchAt:[NSDate dateWithTimeIntervalSinceNow:12 * Hour] attemptInProgress:NO];
+    NSMutableDictionary *json = [store.fetchStateJson mutableCopy];
+    [json removeObjectForKey:@"sourceIdentifier"];
+    store.fetchStateJson = json;
+    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
+    service.response = [self successResponseWithTag:@"v1"];
+
+    XCTAssertNotNil([[self enabledHandlerWithService:service store:store] currentConfiguration]);
+    XCTAssertEqual(service.requestCount, 1);
+}
+- (void)testInMemoryCooldownIsCappedAt24Hours {
+    // The device clock was ahead when a fetch failed, then was corrected, so the cooldown in memory is far in the
+    // future. A long-running process must not be locked out for longer than the cap, as the copy loaded at the
+    // next launch would not be.
+    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
+    service.response = BSGResponseWithType(BSGRemoteConfigServiceResponseTypeError);
+    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
+    XCTAssertNil([handler currentConfiguration]);
+    XCTAssertEqual(service.requestCount, 1);
+    BSGRemoteConfigFetchState *inMemory = [handler valueForKey:@"fetchState"];
+    inMemory.nextAllowedFetchAt = [NSDate dateWithTimeIntervalSinceNow:30 * 24 * Hour];
+
+    XCTAssertNil([handler currentConfiguration]);
+    XCTAssertEqual(service.requestCount, 1, @"the capped cooldown still applies");
+    XCTAssertLessThanOrEqual([inMemory.nextAllowedFetchAt timeIntervalSinceNow], 24 * Hour);
+    XCTAssertLessThanOrEqual([store.fetchState.nextAllowedFetchAt timeIntervalSinceNow], 24 * Hour, @"and is saved");
+}
 
 @end
 
@@ -1308,6 +1351,9 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     BugsnagConfiguration *configuration = [[BugsnagConfiguration alloc] initWithApiKey:DUMMY_APIKEY_32CHAR_1];
     configuration.appVersion = @"1.0";
     self.store = [BSGRemoteConfigStore storeWithLocations:[BSGFileLocations current] configuration:configuration];
+    // A run that crashed during the read-only directory test would otherwise leave the directory unwritable.
+    [[NSFileManager defaultManager] setAttributes:@{NSFilePosixPermissions: @0755}
+                                     ofItemAtPath:[BSGFileLocations current].remoteConfigurations error:nil];
     [self.store clearFetchState];
 }
 - (void)tearDown {
@@ -1358,45 +1404,37 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     XCTAssertNotNil([self.store saveConfiguration:configuration]);
     return configuration;
 }
-- (void)testExpiryUpdateWithMatchingTagIsSaved {
-    [self cachedConfigWithTag:@"\"v1\""];
-    NSDate *expiry = [NSDate dateWithTimeIntervalSinceNow:Hour];
-    BSGRemoteConfiguration *revalidated = nil;
-    // A weak validator for the same tag still matches.
-    XCTAssertEqual([self.store updateExpiryDate:expiry configurationTag:@"W/\"v1\"" configuration:&revalidated],
-                   BSGRemoteConfigExpiryUpdateResultUpdated);
-    XCTAssertEqualWithAccuracy(revalidated.expiryDate.timeIntervalSince1970, expiry.timeIntervalSince1970, 0.01);
-    XCTAssertEqualWithAccuracy([self.store loadConfiguration].expiryDate.timeIntervalSince1970, expiry.timeIntervalSince1970, 0.01);
-    [self.store clear];
-}
-- (void)testExpiryUpdateWithDifferentTagIsAMismatch {
-    [self cachedConfigWithTag:@"\"v1\""];
-    BSGRemoteConfiguration *revalidated = nil;
-    XCTAssertEqual([self.store updateExpiryDate:[NSDate dateWithTimeIntervalSinceNow:Hour] configurationTag:@"\"v2\"" configuration:&revalidated],
-                   BSGRemoteConfigExpiryUpdateResultTagMismatch);
-    XCTAssertNil(revalidated);
-    [self.store clear];
-}
-- (void)testExpiryUpdateWithoutCachedConfigIsMissing {
-    [self.store clear];
-    BSGRemoteConfiguration *revalidated = nil;
-    XCTAssertEqual([self.store updateExpiryDate:[NSDate dateWithTimeIntervalSinceNow:Hour] configurationTag:@"\"v1\"" configuration:&revalidated],
-                   BSGRemoteConfigExpiryUpdateResultMissing);
-    XCTAssertNil(revalidated);
-}
 - (BSGRemoteConfigStore *)storeForAppVersion:(NSString *)appVersion bundleVersion:(NSString *)bundleVersion {
-    BugsnagConfiguration *configuration = [[BugsnagConfiguration alloc] initWithApiKey:DUMMY_APIKEY_32CHAR_1];
+    return [self storeForAppVersion:appVersion bundleVersion:bundleVersion apiKey:DUMMY_APIKEY_32CHAR_1 configurationURL:nil];
+}
+- (BSGRemoteConfigStore *)storeForAppVersion:(NSString *)appVersion
+                               bundleVersion:(NSString *)bundleVersion
+                                      apiKey:(NSString *)apiKey
+                            configurationURL:(NSString *)configurationURL {
+    BugsnagConfiguration *configuration = [[BugsnagConfiguration alloc] initWithApiKey:apiKey];
     configuration.appVersion = appVersion;
     configuration.bundleVersion = bundleVersion;
+    if (configurationURL) {
+        configuration.endpoints.configuration = configurationURL;
+    }
     return [BSGRemoteConfigStore storeWithLocations:[BSGFileLocations current] configuration:configuration];
+}
+- (NSArray<NSString *> *)cachedConfigFileNames {
+    return [[NSFileManager defaultManager] contentsOfDirectoryAtPath:[BSGFileLocations current].remoteConfigurations error:nil];
+}
+- (void)assertFileName:(NSString *)fileName matches:(NSString *)pattern {
+    NSPredicate *predicate = [NSPredicate predicateWithFormat:@"SELF MATCHES %@", pattern];
+    BOOL matches = [predicate evaluateWithObject:fileName];
+    XCTAssertTrue(matches, @"%@ does not match %@", fileName, pattern);
 }
 - (void)testCachedConfigIsScopedToAppVersionAndBuild {
     BSGRemoteConfigStore *build7 = [self storeForAppVersion:@"1.0" bundleVersion:@"7"];
     [build7 clear];
     BSGRemoteConfiguration *config = [BSGRemoteConfiguration configFromJson:@{} eTag:@"v1" expiryDate:[NSDate dateWithTimeIntervalSinceNow:Hour]];
     XCTAssertNotNil([build7 saveConfiguration:config]);
-    NSArray *files = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:[BSGFileLocations current].remoteConfigurations error:nil];
-    XCTAssertEqualObjects(files, @[@"core-1.0-7"]);
+    NSArray<NSString *> *files = [self cachedConfigFileNames];
+    XCTAssertEqual(files.count, 1);
+    [self assertFileName:files.firstObject matches:@"core-1\\.0-7-[0-9a-f]{16}"];
 
     XCTAssertNotNil([[self storeForAppVersion:@"1.0" bundleVersion:@"7"] loadConfiguration]);
     XCTAssertNil([[self storeForAppVersion:@"1.0" bundleVersion:@"8"] loadConfiguration]);
@@ -1407,20 +1445,131 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     BSGRemoteConfigStore *store = [self storeForAppVersion:@"1.0" bundleVersion:nil];
     [store clear];
     XCTAssertNotNil([store saveConfiguration:[BSGRemoteConfiguration configFromJson:@{} eTag:@"v1" expiryDate:[NSDate dateWithTimeIntervalSinceNow:Hour]]]);
-    NSArray *files = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:[BSGFileLocations current].remoteConfigurations error:nil];
-    XCTAssertEqualObjects(files, @[@"core-1.0"]);
+    NSArray<NSString *> *files = [self cachedConfigFileNames];
+    XCTAssertEqual(files.count, 1);
+    [self assertFileName:files.firstObject matches:@"core-1\\.0-[0-9a-f]{16}"];
     [store clear];
 }
-- (void)testFetchTimeIsSavedAndUpdatedBy304 {
+- (void)testCachedConfigIsScopedToApiKeyAndConfigurationURL {
+    // An app that switches project (API key) or config service (URL) must not apply the other one's rules.
+    BSGRemoteConfigStore *store = [self storeForAppVersion:@"1.0" bundleVersion:@"7"];
+    [store clear];
+    XCTAssertNotNil([store saveConfiguration:[BSGRemoteConfiguration configFromJson:@{@"discardRules": @[@{@"matchType": @"ALL"}]}
+                                                                               eTag:@"v1"
+                                                                         expiryDate:[NSDate dateWithTimeIntervalSinceNow:Hour]]]);
+
+    XCTAssertNotNil([[self storeForAppVersion:@"1.0" bundleVersion:@"7"] loadConfiguration]);
+    XCTAssertNil([[self storeForAppVersion:@"1.0" bundleVersion:@"7" apiKey:DUMMY_APIKEY_32CHAR_2 configurationURL:nil] loadConfiguration],
+                 @"another project's config is not applied");
+    XCTAssertNil([[self storeForAppVersion:@"1.0" bundleVersion:@"7" apiKey:DUMMY_APIKEY_32CHAR_1
+                          configurationURL:@"https://config.example.com/error-config"] loadConfiguration],
+                 @"another config service's config is not applied");
+    // The API key itself is not written into the file name.
+    XCTAssertFalse([[self cachedConfigFileNames].firstObject containsString:DUMMY_APIKEY_32CHAR_1]);
+    [store clear];
+}
+- (BSGRemoteConfigStore *)storeForReleaseStage:(NSString *)releaseStage {
+    BugsnagConfiguration *configuration = [[BugsnagConfiguration alloc] initWithApiKey:DUMMY_APIKEY_32CHAR_1];
+    configuration.appVersion = @"1.0";
+    configuration.bundleVersion = @"7";
+    configuration.releaseStage = releaseStage;
+    return [BSGRemoteConfigStore storeWithLocations:[BSGFileLocations current] configuration:configuration];
+}
+- (void)testCachedConfigIsScopedToReleaseStage {
+    // The release stage is sent with the request, so the service's rules can differ for it. Installing an App
+    // Store build over a TestFlight build of the same version, or switching between Debug and Release, must not
+    // apply the other stage's rules.
+    BSGRemoteConfigStore *testflight = [self storeForReleaseStage:@"testflight"];
+    [testflight clear];
+    XCTAssertNotNil([testflight saveConfiguration:[BSGRemoteConfiguration configFromJson:@{@"discardRules": @[@{@"matchType": @"ALL"}]}
+                                                                                    eTag:@"v1"
+                                                                              expiryDate:[NSDate dateWithTimeIntervalSinceNow:Hour]]]);
+
+    XCTAssertNotNil([[self storeForReleaseStage:@"testflight"] loadConfiguration]);
+    XCTAssertNil([[self storeForReleaseStage:@"production"] loadConfiguration], @"another stage's config is not applied");
+    XCTAssertNotEqualObjects([[self storeForReleaseStage:@"testflight"] configurationSourceIdentifier],
+                             [[self storeForReleaseStage:@"production"] configurationSourceIdentifier],
+                             @"the retry state is scoped to the stage too");
+    [testflight clear];
+}
+- (void)testVersionAndBuildThatJoinToTheSameNameDoNotShareACachedConfig {
+    // "1.0-2" with build "3" and "1.0" with build "2-3" have the same readable prefix (core-1.0-2-3), and so do
+    // "1/2" and "1_2" once "/" is replaced; the identifier still keeps their caches apart.
+    BSGRemoteConfigStore *store = [self storeForAppVersion:@"1.0-2" bundleVersion:@"3"];
+    [store clear];
+    XCTAssertNotNil([store saveConfiguration:[BSGRemoteConfiguration configFromJson:@{} eTag:@"v1"
+                                                                         expiryDate:[NSDate dateWithTimeIntervalSinceNow:Hour]]]);
+    XCTAssertNotNil([[self storeForAppVersion:@"1.0-2" bundleVersion:@"3"] loadConfiguration]);
+    XCTAssertNil([[self storeForAppVersion:@"1.0" bundleVersion:@"2-3"] loadConfiguration]);
+    [store clear];
+
+    BSGRemoteConfigStore *slash = [self storeForAppVersion:@"1/2" bundleVersion:nil];
+    XCTAssertNotNil([slash saveConfiguration:[BSGRemoteConfiguration configFromJson:@{} eTag:@"v1"
+                                                                         expiryDate:[NSDate dateWithTimeIntervalSinceNow:Hour]]]);
+    XCTAssertNil([[self storeForAppVersion:@"1_2" bundleVersion:nil] loadConfiguration]);
+    [slash clear];
+}
+- (void)testCachedConfigWithDiscardRulesThatAreNotAnArrayLoadsWithoutThrowing {
+    // A cache file whose discardRules is null, a string or a number used to throw when loaded at launch, before
+    // the file could be cleared, so the app crashed on every launch.
+    BSGRemoteConfigStore *store = [self storeForAppVersion:@"1.0" bundleVersion:@"7"];
+    for (id value in @[[NSNull null], @"ALL", @5]) {
+        [store clear];
+        XCTAssertNotNil([store saveConfiguration:[BSGRemoteConfiguration configFromJson:@{} eTag:@"v1"
+                                                                             expiryDate:[NSDate dateWithTimeIntervalSinceNow:Hour]]]);
+        NSString *path = [[BSGFileLocations current].remoteConfigurations
+                          stringByAppendingPathComponent:[self cachedConfigFileNames].firstObject];
+        NSMutableDictionary *json = [[NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:path] options:0 error:nil] mutableCopy];
+        json[@"discardRules"] = value;
+        XCTAssertTrue([[NSJSONSerialization dataWithJSONObject:json options:0 error:nil] writeToFile:path atomically:YES]);
+
+        BSGRemoteConfiguration *loaded = nil;
+        XCTAssertNoThrow(loaded = [store loadConfiguration], @"discardRules = %@", value);
+        XCTAssertEqualObjects(loaded.configurationTag, @"v1", @"discardRules = %@", value);
+        XCTAssertEqual(loaded.discardRules.count, 0, @"discardRules = %@", value);
+    }
+    [store clear];
+}
+- (void)testSourceIdentifierCoversThePayloadVersion {
+    // A future SDK that asks for a new config format (a new payload version) must not reuse a config cached in
+    // the old one, even in a rebuild that keeps the app version and build. The identifier is the SHA-256 of
+    // every value the cache is scoped by, the payload version included.
+    BugsnagConfiguration *configuration = [[BugsnagConfiguration alloc] initWithApiKey:DUMMY_APIKEY_32CHAR_1];
+    configuration.appVersion = @"1.0";
+    configuration.bundleVersion = @"7";
+    configuration.releaseStage = @"production";
+    BSGRemoteConfigStore *store = [BSGRemoteConfigStore storeWithLocations:[BSGFileLocations current] configuration:configuration];
+    NSArray *values = @[DUMMY_APIKEY_32CHAR_1, configuration.endpoints.configuration, @"1.0", @"7", @"production",
+                        BSGRemoteConfigPayloadVersion];
+    NSData *data = [NSJSONSerialization dataWithJSONObject:values options:0 error:nil];
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    NSMutableString *expected = [NSMutableString string];
+    for (int i = 0; i < 8; i++) {
+        [expected appendFormat:@"%02x", digest[i]];
+    }
+    XCTAssertEqualObjects([store configurationSourceIdentifier], expected);
+}
+- (void)testConfigCachedUnderAnOlderFileNameIsNotReadAndIsCleared {
+    // Configs cached by an earlier SDK have no API key and URL component in their name. They are not read, so an
+    // upgrade fetches the config once, and clearing the store (as a launch that finds no cached config does)
+    // removes them.
+    BSGRemoteConfigStore *store = [self storeForAppVersion:@"1.0" bundleVersion:@"7"];
+    [store clear];
+    NSString *legacyPath = [[BSGFileLocations current].remoteConfigurations stringByAppendingPathComponent:@"core-1.0-7"];
+    NSDictionary *legacyJson = [[BSGRemoteConfiguration configFromJson:@{} eTag:@"v1"
+                                                            expiryDate:[NSDate dateWithTimeIntervalSinceNow:Hour]] toJson];
+    XCTAssertTrue([[NSJSONSerialization dataWithJSONObject:legacyJson options:0 error:nil] writeToFile:legacyPath atomically:YES]);
+
+    XCTAssertNil([store loadConfiguration]);
+    [store clear];
+    XCTAssertEqual([self cachedConfigFileNames].count, 0);
+}
+- (void)testFetchTimeIsSaved {
     BSGRemoteConfiguration *config = [BSGRemoteConfiguration configFromJson:@{} eTag:@"v1" expiryDate:[NSDate dateWithTimeIntervalSinceNow:Hour]];
     config.fetchedAt = [NSDate dateWithTimeIntervalSinceNow:-Hour];
     XCTAssertNotNil([self.store saveConfiguration:config]);
     XCTAssertEqualWithAccuracy([self.store loadConfiguration].fetchedAt.timeIntervalSinceNow, -Hour, 1);
-
-    BSGRemoteConfiguration *revalidated = nil;
-    XCTAssertEqual([self.store updateExpiryDate:[NSDate dateWithTimeIntervalSinceNow:Hour] configurationTag:@"v1" configuration:&revalidated],
-                   BSGRemoteConfigExpiryUpdateResultUpdated);
-    XCTAssertEqualWithAccuracy([self.store loadConfiguration].fetchedAt.timeIntervalSinceNow, 0, 5);
     [self.store clear];
 }
 - (void)testFetchStateRecordsBuild {
@@ -1452,22 +1601,34 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
 @property (nonatomic, strong) NSData *body;
 /// When set, the request fails with this error and no HTTP response.
 @property (nonatomic, strong) NSError *error;
+/// When set, the HTTP response (and any body) is delivered together with this error, as when the connection fails
+/// after the headers arrived.
+@property (nonatomic, strong) NSError *errorAfterHeaders;
+/// When set, the body is delivered with a plain NSURLResponse, as for a URL that is not http or https.
+@property (nonatomic) BOOL nonHTTPResponse;
+@property (nonatomic) NSUInteger requestCount;
+/// Called with the request's number before it is answered, to change the answer per request.
+@property (nonatomic, copy) void (^onRequest)(NSUInteger requestNumber, BSGRemoteConfigSessionMock *session);
 @end
 @implementation BSGRemoteConfigSessionMock
 - (NSURLSessionDataTask *)dataTaskWithRequest:(NSURLRequest *)request
                             completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))completionHandler {
     self.lastRequest = request;
+    self.requestCount++;
+    if (self.onRequest) { self.onRequest(self.requestCount, self); }
     if (self.error) {
         BSGRemoteConfigDataTaskMock *task = [BSGRemoteConfigDataTaskMock new];
         task.onResume = ^{ completionHandler(nil, nil, self.error); };
         return (NSURLSessionDataTask *)task;
     }
-    NSHTTPURLResponse *response = [[NSHTTPURLResponse alloc] initWithURL:request.URL
-                                                              statusCode:self.statusCode
-                                                             HTTPVersion:@"HTTP/1.1"
-                                                            headerFields:self.headers];
+    NSURLResponse *response = self.nonHTTPResponse
+        ? [[NSURLResponse alloc] initWithURL:request.URL MIMEType:@"application/json" expectedContentLength:-1 textEncodingName:nil]
+        : [[NSHTTPURLResponse alloc] initWithURL:request.URL
+                                      statusCode:self.statusCode
+                                     HTTPVersion:@"HTTP/1.1"
+                                    headerFields:self.headers];
     BSGRemoteConfigDataTaskMock *task = [BSGRemoteConfigDataTaskMock new];
-    task.onResume = ^{ completionHandler(self.body, response, nil); };
+    task.onResume = ^{ completionHandler(self.body, response, self.errorAfterHeaders); };
     return (NSURLSessionDataTask *)task;
 }
 @end
@@ -1491,21 +1652,26 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
                                                                           device:device
                                                                              app:[BugsnagApp new]];
     __block BSGRemoteConfigServiceResponse *result = nil;
-    [service loadRemoteConfigWithCurrentTag:tag completion:^(BSGRemoteConfigServiceResponse *response) {
+    [service loadRemoteConfigWithETag:tag completion:^(BSGRemoteConfigServiceResponse *response) {
         result = response;
     }];
     return result;
 }
-- (void)testRequestUsesTimeoutAndConditionalHeader {
+- (void)testRequestUsesTimeoutAndSendsAnETagOnlyWhenOneIsCached {
     BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
-    session.statusCode = 304;
-    session.headers = @{@"ETag": @"\"v1-xyz\""};
-    BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:@"\"v1-xyz\""];
-
+    session.statusCode = 200;
+    session.headers = @{@"ETag": @"\"v1\"", @"Cache-Control": @"max-age=3600"};
+    BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:nil];
     XCTAssertEqual(session.lastRequest.timeoutInterval, 30);
-    XCTAssertEqualObjects([session.lastRequest valueForHTTPHeaderField:@"If-None-Match"], @"\"v1-xyz\"");
-    XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeNotModified);
-    XCTAssertEqual(response.retryAfter, 0);
+    XCTAssertNil([session.lastRequest valueForHTTPHeaderField:@"If-None-Match"], @"nothing cached, no ETag");
+    XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeSuccess);
+
+    for (NSString *blank in @[@"", @"  ", @"\"v1\"\r\nX-Injected: 1", @"\"v\t1\""]) {
+        [self responseForSession:session tag:blank];
+        XCTAssertNil([session.lastRequest valueForHTTPHeaderField:@"If-None-Match"]);
+    }
+    [self responseForSession:session tag:@"\"v1\""];
+    XCTAssertEqualObjects([session.lastRequest valueForHTTPHeaderField:@"If-None-Match"], @"\"v1\"");
 }
 - (void)testRequestSendsDeviceIdHeader {
     BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
@@ -1514,6 +1680,15 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     device.id = @"5f0c"; // same dummy device ID as EventApiValidationTest
     [self responseForSession:session tag:nil device:device];
     XCTAssertEqualObjects([session.lastRequest valueForHTTPHeaderField:@"Bugsnag-Device-Id"], device.id);
+}
+- (void)testRequestIsMarkedAsTheSDKsOwnForTheNetworkRequestPlugin {
+    BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
+    session.statusCode = 200;
+    [self responseForSession:session tag:nil];
+    // The literal is the key BugsnagNetworkRequestPlugin checks, so a rename on one side fails here.
+    XCTAssertEqualObjects(BSGInternalRequestPropertyKey, @"com.bugsnag.internal-request");
+    XCTAssertEqualObjects([NSURLProtocol propertyForKey:@"com.bugsnag.internal-request" inRequest:session.lastRequest], @YES);
+    XCTAssertNil([session.lastRequest valueForHTTPHeaderField:@"com.bugsnag.internal-request"], @"the mark is not sent");
 }
 - (void)testRequestOmitsDeviceIdHeaderWithoutDeviceId {
     for (NSString *deviceId in @[[NSNull null], @""]) {
@@ -1525,26 +1700,14 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
         XCTAssertNil([session.lastRequest valueForHTTPHeaderField:@"Bugsnag-Device-Id"]);
     }
 }
-- (void)testRetryAfterSecondsIsReadFromFailedResponse {
-    BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
-    session.statusCode = 503;
-    session.headers = @{@"Retry-After": @" 120 "};
-    BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:nil];
-    XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeError);
-    XCTAssertEqual(response.retryAfter, 120);
-}
-- (void)testRetryAfterHeaderNameIsCaseInsensitive {
-    BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
-    session.statusCode = 429;
-    session.headers = @{@"retry-after": @"60"};
-    XCTAssertEqual([self responseForSession:session tag:nil].retryAfter, 60);
-}
-- (void)testRetryAfterIgnoresHTTPDateAndInvalidValues {
-    for (NSString *value in @[@"Wed, 21 Oct 2026 07:28:00 GMT", @"-5", @"0", @"abc", @"10s"]) {
+- (void)testServiceUnavailableIsAFailureWhateverItsRetryAfter {
+    for (NSString *retryAfter in @[@"120", @"3600", @"Wed, 21 Oct 2026 07:28:00 GMT"]) {
         BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
         session.statusCode = 503;
-        session.headers = @{@"Retry-After": value};
-        XCTAssertEqual([self responseForSession:session tag:nil].retryAfter, 0, @"%@", value);
+        session.headers = @{@"Retry-After": retryAfter};
+        BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:nil];
+        XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeError, @"%@", retryAfter);
+        XCTAssertFalse(response.networkUnavailable, @"%@", retryAfter);
     }
 }
 - (void)testOfflineErrorsAreReportedAsNetworkUnavailable {
@@ -1554,7 +1717,6 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
         BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:nil];
         XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeError, @"%@", code);
         XCTAssertTrue(response.networkUnavailable, @"%@", code);
-        XCTAssertTrue(response.failedWithoutResponse, @"%@", code);
     }
 }
 - (void)testTimeoutAndServerUnreachableAreFailures {
@@ -1563,9 +1725,8 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
         session.error = [NSError errorWithDomain:NSURLErrorDomain code:code.integerValue userInfo:nil];
         BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:nil];
         XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeError, @"%@", code);
+        // The request was sent, so even a connection lost because the device went offline is a failure.
         XCTAssertFalse(response.networkUnavailable, @"%@", code);
-        // The device may have lost its network, so the handler re-checks before counting it.
-        XCTAssertTrue(response.failedWithoutResponse, @"%@", code);
     }
 }
 - (void)testClientErrorIsReportedAsFailure {
@@ -1573,50 +1734,7 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     session.statusCode = 404;
     BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:nil];
     XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeError);
-    // The service answered, so this is a failure of the service, counted without re-checking the network.
-    XCTAssertFalse(response.failedWithoutResponse);
-}
-- (void)testJitteredLifetimeShortensByUpToTenPercent {
-    XCTAssertEqualWithAccuracy([BSGRemoteConfigService jitteredLifetime:1000 randomFraction:0], 1000, 0.001);
-    XCTAssertEqualWithAccuracy([BSGRemoteConfigService jitteredLifetime:1000 randomFraction:0.5], 950, 0.001);
-    XCTAssertEqualWithAccuracy([BSGRemoteConfigService jitteredLifetime:1000 randomFraction:1], 900, 0.001);
-    XCTAssertEqualWithAccuracy([BSGRemoteConfigService jitteredLifetime:1000 randomFraction:-1], 1000, 0.001);
-    XCTAssertEqualWithAccuracy([BSGRemoteConfigService jitteredLifetime:1000 randomFraction:2], 900, 0.001);
-}
-- (void)testMaxAgeExpiryIsJitteredWithinTenPercent {
-    NSMutableSet *lifetimes = [NSMutableSet set];
-    for (int i = 0; i < 20; i++) {
-        BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
-        session.statusCode = 200;
-        session.headers = @{@"ETag": @"\"v1\"", @"Cache-Control": @"max-age=86400"};
-        NSDate *before = [NSDate date];
-        BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:nil];
-        NSTimeInterval lifetime = [response.configuration.expiryDate timeIntervalSinceDate:before];
-        XCTAssertGreaterThanOrEqual(lifetime, 86400 * 0.9 - 1);
-        XCTAssertLessThanOrEqual(lifetime, 86400 + 1);
-        [lifetimes addObject:@((NSInteger)lifetime)];
-    }
-    // Devices fetching at the same moment should not all expire at the same moment.
-    XCTAssertGreaterThan(lifetimes.count, 1);
-}
-- (void)testNotModifiedExpiryIsJittered {
-    BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
-    session.statusCode = 304;
-    session.headers = @{@"ETag": @"\"v1\"", @"Cache-Control": @"max-age=1000"};
-    NSDate *before = [NSDate date];
-    NSTimeInterval lifetime = [[self responseForSession:session tag:@"\"v1\""].expiryDate timeIntervalSinceDate:before];
-    XCTAssertGreaterThanOrEqual(lifetime, 900 - 1);
-    XCTAssertLessThanOrEqual(lifetime, 1000 + 1);
-}
-- (void)testDefaultExpiryWithoutMaxAgeIsJittered {
-    BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
-    session.statusCode = 200;
-    session.headers = @{@"ETag": @"\"v1\""};
-    NSDate *before = [NSDate date];
-    NSTimeInterval lifetime = [[self responseForSession:session tag:nil].configuration.expiryDate timeIntervalSinceDate:before];
-    NSTimeInterval defaultLifetime = 86400 + 7200;
-    XCTAssertGreaterThanOrEqual(lifetime, defaultLifetime * 0.9 - 1);
-    XCTAssertLessThanOrEqual(lifetime, defaultLifetime + 1);
+    XCTAssertFalse(response.networkUnavailable);
 }
 - (BSGRemoteConfigServiceResponse *)responseForSession:(BSGRemoteConfigSessionMock *)session
                                                    tag:(NSString *)tag
@@ -1631,89 +1749,27 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
                                                                           device:[BugsnagDevice new]
                                                                              app:[BugsnagApp new]];
     __block BSGRemoteConfigServiceResponse *result = nil;
-    [service loadRemoteConfigWithCurrentTag:tag completion:^(BSGRemoteConfigServiceResponse *response) {
+    [service loadRemoteConfigWithETag:tag completion:^(BSGRemoteConfigServiceResponse *response) {
         result = response;
     }];
     return result;
 }
-- (void)assertLifetimeOfExpiry:(NSDate *)expiryDate since:(NSDate *)before isAbout:(NSTimeInterval)lifetime {
-    NSTimeInterval actual = [expiryDate timeIntervalSinceDate:before];
-    XCTAssertGreaterThanOrEqual(actual, lifetime * 0.9 - 1);
-    XCTAssertLessThanOrEqual(actual, lifetime + 1);
-}
-- (void)testShortMaxAgeIsRaisedToMinimumLifetime {
-    for (NSString *maxAge in @[@"max-age=1", @"max-age=60", @"max-age=899"]) {
+- (void)testMissingOrInvalidMaxAgeIsAFailure {
+    // Every 200 must say how long its config lasts. 0 is valid; anything that is not a non-negative number is not.
+    NSArray *cacheControls = @[[NSNull null], @"", @"no-cache", @"no-store", @"public", @"max-age=", @"max-age=-5",
+                               @"max-age=abc", @"max-age=10s", @"max-age=1e999", @"s-maxage=60", @"max-age",
+                               @"maxage=60"];
+    for (id cacheControl in cacheControls) {
         BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
         session.statusCode = 200;
-        session.headers = @{@"ETag": @"\"v1\"", @"Cache-Control": maxAge};
-        NSDate *before = [NSDate date];
-        [self assertLifetimeOfExpiry:[self responseForSession:session tag:nil].configuration.expiryDate
-                               since:before isAbout:15 * Minute];
+        session.headers = [cacheControl isKindOfClass:[NSString class]]
+            ? @{@"ETag": @"\"v1\"", @"Cache-Control": cacheControl} : @{@"ETag": @"\"v1\""};
+        session.body = [@"{\"discardRules\":[{\"matchType\":\"ALL\"}]}" dataUsingEncoding:NSUTF8StringEncoding];
+        BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:nil];
+        XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeError, @"Cache-Control: %@", cacheControl);
+        XCTAssertNil(response.configuration, @"Cache-Control: %@", cacheControl);
+        XCTAssertFalse(response.networkUnavailable, @"Cache-Control: %@", cacheControl);
     }
-}
-- (void)testShortMaxAgeOn304IsRaisedToMinimumLifetime {
-    BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
-    session.statusCode = 304;
-    session.headers = @{@"ETag": @"\"v1\"", @"Cache-Control": @"max-age=1"};
-    NSDate *before = [NSDate date];
-    [self assertLifetimeOfExpiry:[self responseForSession:session tag:@"\"v1\""].expiryDate since:before isAbout:15 * Minute];
-}
-- (void)testTinyUpdateIntervalWithoutMaxAgeIsRaisedToMinimumLifetime {
-    BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
-    session.statusCode = 200;
-    session.headers = @{@"ETag": @"\"v1\""};
-    NSDate *before = [NSDate date];
-    BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:nil configure:^(BugsnagConfiguration *configuration) {
-        configuration.remoteConfigUpdateInterval = 1;
-        configuration.remoteConfigUpdateTolerance = 0;
-    }];
-    [self assertLifetimeOfExpiry:response.configuration.expiryDate since:before isAbout:15 * Minute];
-}
-- (void)testLongerMaxAgeIsNotChangedByMinimumLifetime {
-    BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
-    session.statusCode = 200;
-    session.headers = @{@"ETag": @"\"v1\"", @"Cache-Control": @"max-age=3600"};
-    NSDate *before = [NSDate date];
-    [self assertLifetimeOfExpiry:[self responseForSession:session tag:nil].configuration.expiryDate since:before isAbout:Hour];
-}
-- (void)testMinimumLifetimeOfZeroKeepsShortMaxAge {
-    BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
-    session.statusCode = 200;
-    session.headers = @{@"ETag": @"\"v1\"", @"Cache-Control": @"max-age=4"};
-    NSDate *before = [NSDate date];
-    BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:nil configure:^(BugsnagConfiguration *configuration) {
-        configuration.remoteConfigMinimumLifetime = 0;
-    }];
-    [self assertLifetimeOfExpiry:response.configuration.expiryDate since:before isAbout:4];
-}
-- (void)testVeryLongMaxAgeIsCappedAtSevenDays {
-    for (NSString *maxAge in @[@"max-age=31536000", @"max-age=1e300"]) {
-        BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
-        session.statusCode = 200;
-        session.headers = @{@"ETag": @"\"v1\"", @"Cache-Control": maxAge};
-        NSDate *before = [NSDate date];
-        [self assertLifetimeOfExpiry:[self responseForSession:session tag:nil].configuration.expiryDate
-                               since:before isAbout:7 * 24 * Hour];
-    }
-}
-- (void)testMaxAgeThatIsNotAFiniteNumberIsIgnored {
-    BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
-    session.statusCode = 200;
-    session.headers = @{@"ETag": @"\"v1\"", @"Cache-Control": @"max-age=1e999"};
-    NSDate *before = [NSDate date];
-    // Treated as missing: the default lifetime (update interval + tolerance).
-    [self assertLifetimeOfExpiry:[self responseForSession:session tag:nil].configuration.expiryDate
-                           since:before isAbout:86400 + 7200];
-}
-- (void)testVeryLongUpdateIntervalIsCappedAtSevenDays {
-    BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
-    session.statusCode = 200;
-    session.headers = @{@"ETag": @"\"v1\""};
-    NSDate *before = [NSDate date];
-    BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:nil configure:^(BugsnagConfiguration *configuration) {
-        configuration.remoteConfigUpdateInterval = 365 * 24 * Hour;
-    }];
-    [self assertLifetimeOfExpiry:response.configuration.expiryDate since:before isAbout:7 * 24 * Hour];
 }
 - (void)testEmptySuccessBodyIsValidEmptyConfig {
     BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
@@ -1732,41 +1788,509 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeError);
     XCTAssertNil(response.configuration);
 }
-- (void)testSuccessWithoutETagIsInvalidOnRefresh {
-    // The rules are new, so they must not be labelled with the tag the request sent.
+- (void)testEmptySuccessBodyWithoutETagIsInvalid {
     BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
     session.statusCode = 200;
-    session.headers = @{@"Cache-Control": @"max-age=3600"};
-    session.body = [@"{\"discardRules\":[{\"matchType\":\"ALL\"}]}" dataUsingEncoding:NSUTF8StringEncoding];
+    session.headers = @{@"Cache-Control": @"max-age=60"};
+    XCTAssertEqual([self responseForSession:session tag:nil].type, BSGRemoteConfigServiceResponseTypeError);
+}
+#pragma mark Malformed responses and headers
+
+- (BSGRemoteConfigServiceResponse *)successResponseWithBody:(NSString *)body {
+    BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
+    session.statusCode = 200;
+    session.headers = @{@"ETag": @"\"v1\"", @"Cache-Control": @"max-age=3600"};
+    session.body = [body dataUsingEncoding:NSUTF8StringEncoding];
+    return [self responseForSession:session tag:nil];
+}
+- (void)testDiscardRulesThatAreNotAnArrayDoNotThrow {
+    // Iterating null, a string or a number throws, and nothing up the stack catches it, so this used to crash the
+    // app. Such a value has no rules; the response is still a valid (empty) config.
+    for (NSString *value in @[@"null", @"\"ALL\"", @"5", @"true", @"{\"matchType\":\"ALL\"}"]) {
+        NSString *body = [NSString stringWithFormat:@"{\"discardRules\":%@}", value];
+        BSGRemoteConfigServiceResponse *response = nil;
+        XCTAssertNoThrow(response = [self successResponseWithBody:body], @"discardRules = %@", value);
+        XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeSuccess, @"discardRules = %@", value);
+        XCTAssertEqual(response.configuration.discardRules.count, 0, @"discardRules = %@", value);
+    }
+}
+- (void)testSuccessBodyThatIsNotAJsonObjectIsAnError {
+    // An HTML page (a captive portal), truncated JSON, a top-level array or null is not a config.
+    for (NSString *body in @[@"<html>Sign in</html>", @"{\"discardRules\":[", @"[]", @"null", @"\"text\""]) {
+        BSGRemoteConfigServiceResponse *response = [self successResponseWithBody:body];
+        XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeError, @"body = %@", body);
+        XCTAssertNil(response.configuration, @"body = %@", body);
+    }
+}
+- (void)testErrorAfterTheHeadersIsAFailureNotAnEmptyConfig {
+    // The connection drops after a 200's headers: the body is missing, so the response must not become an empty
+    // config that replaces the cached rules. It is a failure like any other lost connection.
+    BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
+    session.statusCode = 200;
+    session.headers = @{@"ETag": @"\"v2\"", @"Cache-Control": @"max-age=604800"};
+    session.errorAfterHeaders = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorNetworkConnectionLost userInfo:nil];
     BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:@"\"v1\""];
-    XCTAssertEqualObjects([session.lastRequest valueForHTTPHeaderField:@"If-None-Match"], @"\"v1\"");
+    XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeError);
+    XCTAssertNil(response.configuration);
+    XCTAssertFalse(response.networkUnavailable);
+}
+- (void)testBlankETagOnSuccessIsInvalid {
+    for (NSString *etag in @[@"", @"   ", @"\t"]) {
+        BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
+        session.statusCode = 200;
+        session.headers = @{@"ETag": etag, @"Cache-Control": @"max-age=3600"};
+        session.body = [@"{\"discardRules\":[]}" dataUsingEncoding:NSUTF8StringEncoding];
+        BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:nil];
+        XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeError, @"ETag = '%@'", etag);
+    }
+}
+- (void)testETagIsTrimmed {
+    BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
+    session.statusCode = 200;
+    session.headers = @{@"ETag": @"  \"v1\"  ", @"Cache-Control": @"max-age=3600"};
+    BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:nil];
+    XCTAssertEqualObjects(response.configuration.configurationTag, @"\"v1\"");
+}
+- (void)testCacheControlMaxAgeIsCaseInsensitiveAndMayBeQuoted {
+    for (NSString *cacheControl in @[@"MAX-AGE=3600", @"Max-Age=3600", @"max-age=\"3600\"", @"max-age = 3600",
+                                      @"public, max-age=3600", @"no-cache, MAX-AGE=\"3600\", private"]) {
+        BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
+        session.statusCode = 200;
+        session.headers = @{@"ETag": @"\"v1\"", @"Cache-Control": cacheControl};
+        NSDate *before = [NSDate date];
+        BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:nil];
+        NSDate *after = [NSDate date];
+        XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeSuccess, @"Cache-Control: %@", cacheControl);
+        // Exactly max-age: no shortening and no padding above 60 seconds.
+        XCTAssertGreaterThanOrEqual([response.configuration.expiryDate timeIntervalSinceDate:before], 3600, @"%@", cacheControl);
+        XCTAssertLessThanOrEqual([response.configuration.expiryDate timeIntervalSinceDate:after], 3600, @"%@", cacheControl);
+    }
+}
+- (void)testMaxAgeParsing {
+    XCTAssertEqual([BSGRemoteConfigService maxAgeFromCacheControl:@"max-age=0"], 0);
+    XCTAssertEqual([BSGRemoteConfigService maxAgeFromCacheControl:@"max-age=0.5"], 0.5);
+    XCTAssertEqual([BSGRemoteConfigService maxAgeFromCacheControl:@" max-age = \"86400\" "], 86400);
+    XCTAssertEqual([BSGRemoteConfigService maxAgeFromCacheControl:@"no-cache, max-age=60"], 60);
+    // The first max-age wins.
+    XCTAssertEqual([BSGRemoteConfigService maxAgeFromCacheControl:@"max-age=60, max-age=120"], 60);
+    for (NSString *invalid in @[@"", @"no-cache", @"max-age=", @"max-age=-1", @"max-age=abc", @"max-age=10s",
+                                @"max-age=1e999", @"max-age=nan", @"s-maxage=60", @"max-age"]) {
+        XCTAssertLessThan([BSGRemoteConfigService maxAgeFromCacheControl:invalid], 0, @"%@", invalid);
+    }
+    XCTAssertLessThan([BSGRemoteConfigService maxAgeFromCacheControl:nil], 0);
+}
+- (BSGRemoteConfigService *)serviceWithShortLifetimePadding:(NSTimeInterval)padding {
+    BSGTestRemoteConfigConfiguration *configuration =
+        [[BSGTestRemoteConfigConfiguration alloc] initWithApiKey:DUMMY_APIKEY_32CHAR_1];
+    configuration.remoteConfigShortLifetimePadding = padding;
+    return [BSGRemoteConfigService serviceWithSession:[NSURLSession sharedSession] configuration:configuration
+                                             notifier:[BugsnagNotifier new] device:[BugsnagDevice new] app:[BugsnagApp new]];
+}
+- (void)testLifetimeForMaxAge {
+    BSGRemoteConfigService *service = [self serviceWithShortLifetimePadding:60];
+    // max-age 0: a random 60 to 120 seconds.
+    XCTAssertEqual([service lifetimeForMaxAge:0 randomFraction:0], 60);
+    XCTAssertEqual([service lifetimeForMaxAge:0 randomFraction:0.5], 90);
+    XCTAssertEqual([service lifetimeForMaxAge:0 randomFraction:1], 120);
+    XCTAssertEqual([service lifetimeForMaxAge:0 randomFraction:-1], 60, @"fractions are clamped");
+    XCTAssertEqual([service lifetimeForMaxAge:0 randomFraction:2], 120, @"fractions are clamped");
+    // Above 0 and up to 60 seconds: 60 seconds are added, whatever the random fraction.
+    XCTAssertEqual([service lifetimeForMaxAge:0.5 randomFraction:1], 60.5);
+    XCTAssertEqual([service lifetimeForMaxAge:1 randomFraction:0], 61);
+    XCTAssertEqual([service lifetimeForMaxAge:30 randomFraction:0.5], 90);
+    XCTAssertEqual([service lifetimeForMaxAge:60 randomFraction:1], 120);
+    // Longer: exactly max-age, with no upper limit and no shortening.
+    XCTAssertEqual([service lifetimeForMaxAge:61 randomFraction:1], 61);
+    XCTAssertEqual([service lifetimeForMaxAge:3600 randomFraction:1], 3600);
+    XCTAssertEqual([service lifetimeForMaxAge:30 * 24 * 60 * 60 randomFraction:1], 30 * 24 * 60 * 60);
+}
+- (void)testLifetimeForMaxAgeWithoutPaddingKeepsShortMaxAges {
+    // What the Maze Runner fixtures use, so their configs can expire within a few seconds.
+    BSGRemoteConfigService *service = [self serviceWithShortLifetimePadding:0];
+    XCTAssertEqual([service lifetimeForMaxAge:0 randomFraction:1], 0);
+    XCTAssertEqual([service lifetimeForMaxAge:4 randomFraction:1], 4);
+    XCTAssertEqual([service lifetimeForMaxAge:3600 randomFraction:1], 3600);
+}
+- (void)testMaxAgeZeroIsASuccessThatLastsSixtyToOneHundredAndTwentySeconds {
+    NSMutableSet *lifetimes = [NSMutableSet set];
+    for (int i = 0; i < 20; i++) {
+        BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
+        session.statusCode = 200;
+        session.headers = @{@"ETag": @"\"v1\"", @"Cache-Control": @"max-age=0"};
+        session.body = [@"{\"discardRules\":[{\"matchType\":\"ALL\"}]}" dataUsingEncoding:NSUTF8StringEncoding];
+        NSDate *before = [NSDate date];
+        BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:nil];
+        NSDate *after = [NSDate date];
+        XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeSuccess);
+        XCTAssertEqual(response.configuration.discardRules.count, 1, @"the config is used");
+        XCTAssertGreaterThanOrEqual([response.configuration.expiryDate timeIntervalSinceDate:before], 60);
+        XCTAssertLessThanOrEqual([response.configuration.expiryDate timeIntervalSinceDate:after], 120);
+        [lifetimes addObject:@((NSInteger)[response.configuration.expiryDate timeIntervalSinceDate:before])];
+    }
+    // Devices that fetch at the same moment do not all expire at the same moment.
+    XCTAssertGreaterThan(lifetimes.count, 1);
+}
+- (void)testShortAndLongMaxAgesFromTheServer {
+    NSDictionary<NSString *, NSNumber *> *lifetimes = @{@"max-age=30": @90, @"max-age=60": @120, @"max-age=61": @61,
+                                                        @"max-age=2592000": @2592000};
+    for (NSString *cacheControl in lifetimes) {
+        BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
+        session.statusCode = 200;
+        session.headers = @{@"ETag": @"\"v1\"", @"Cache-Control": cacheControl};
+        NSDate *before = [NSDate date];
+        BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:nil];
+        NSDate *after = [NSDate date];
+        XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeSuccess, @"%@", cacheControl);
+        XCTAssertGreaterThanOrEqual([response.configuration.expiryDate timeIntervalSinceDate:before],
+                                    lifetimes[cacheControl].doubleValue, @"%@", cacheControl);
+        XCTAssertLessThanOrEqual([response.configuration.expiryDate timeIntervalSinceDate:after],
+                                 lifetimes[cacheControl].doubleValue, @"%@", cacheControl);
+    }
+}
+- (void)testNotModifiedWhenNoETagWasSentHasNothingToKeep {
+    BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
+    session.statusCode = 304;
+    session.headers = @{@"ETag": @"\"v1\"", @"Cache-Control": @"max-age=3600"};
+    BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:nil];
+    XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeError);
+    XCTAssertTrue(response.notModifiedWithoutCachedConfig);
+    XCTAssertNil(response.configuration);
+    XCTAssertFalse(response.networkUnavailable);
+}
+- (void)testNotModifiedConfirmingTheSentETagKeepsTheCachedConfig {
+    for (NSString *etag in @[@"\"v1\"", @"W/\"v1\"", @" \"v1\" "]) {
+        BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
+        session.statusCode = 304;
+        session.headers = @{@"ETag": etag, @"Cache-Control": @"max-age=3600"};
+        NSDate *before = [NSDate date];
+        BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:@"\"v1\""];
+        XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeNotModified, @"%@", etag);
+        XCTAssertEqualObjects(response.configurationTag, @"\"v1\"", @"%@", etag);
+        XCTAssertNil(response.configuration);
+        XCTAssertEqualWithAccuracy([response.expiryDate timeIntervalSinceDate:before], 3600, 2, @"%@", etag);
+    }
+}
+- (void)testNotModifiedLifetimeFollowsTheMaxAgeRules {
+    NSDictionary<NSString *, NSArray<NSNumber *> *> *expected = @{
+        @"max-age=0": @[@60, @120], @"max-age=30": @[@90, @90], @"max-age=60": @[@120, @120], @"max-age=61": @[@61, @61],
+    };
+    for (NSString *cacheControl in expected) {
+        BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
+        session.statusCode = 304;
+        session.headers = @{@"ETag": @"\"v1\"", @"Cache-Control": cacheControl};
+        NSDate *before = [NSDate date];
+        BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:@"\"v1\""];
+        NSDate *after = [NSDate date];
+        XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeNotModified, @"%@", cacheControl);
+        XCTAssertGreaterThanOrEqual([response.expiryDate timeIntervalSinceDate:before], expected[cacheControl][0].doubleValue - 0.01, @"%@", cacheControl);
+        XCTAssertLessThanOrEqual([response.expiryDate timeIntervalSinceDate:after], expected[cacheControl][1].doubleValue + 0.01, @"%@", cacheControl);
+    }
+}
+- (void)testNotModifiedThatDoesNotConfirmTheSentETagIsAFailure {
+    NSArray<NSDictionary *> *headers = @[
+        @{@"ETag": @"\"v2\"", @"Cache-Control": @"max-age=3600"},   // another version
+        @{@"Cache-Control": @"max-age=3600"},                       // no ETag
+        @{@"ETag": @"", @"Cache-Control": @"max-age=3600"},         // blank ETag
+        @{@"ETag": @"\"v1\""},                                      // no max-age
+        @{@"ETag": @"\"v1\"", @"Cache-Control": @"max-age=abc"},    // invalid max-age
+        @{@"ETag": @"\"v1\"", @"Cache-Control": @"no-cache"},
+    ];
+    for (NSDictionary *header in headers) {
+        BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
+        session.statusCode = 304;
+        session.headers = header;
+        BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:@"\"v1\""];
+        XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeError, @"%@", header);
+        XCTAssertFalse(response.notModifiedWithoutCachedConfig, @"%@", header);
+        XCTAssertNil(response.expiryDate, @"%@", header);
+    }
+}
+- (void)testStatusesOtherThanOKAreFailures {
+    for (NSNumber *status in @[@201, @204, @206, @301, @304, @400, @401, @403, @404, @429, @500, @502, @503, @504]) {
+        BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
+        session.statusCode = status.integerValue;
+        session.headers = @{@"ETag": @"\"v1\"", @"Cache-Control": @"max-age=3600"};
+        session.body = [@"{}" dataUsingEncoding:NSUTF8StringEncoding];
+        BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:nil];
+        XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeError, @"%@", status);
+        XCTAssertNil(response.configuration, @"%@", status);
+    }
+}
+- (void)testResponseThatIsNotHTTPIsAnError {
+    // Without HTTP there is no status, ETag or Cache-Control, so the config cannot be validated or given a safe
+    // lifetime. It used to take its tag and expiry from the body, skipping the minimum and maximum lifetimes.
+    BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
+    session.nonHTTPResponse = YES;
+    session.body = [@"{\"configurationTag\":\"v1\",\"expiryDate\":\"2099-01-01T00:00:00.000Z\",\"discardRules\":[{\"matchType\":\"ALL\"}]}"
+                    dataUsingEncoding:NSUTF8StringEncoding];
+    BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:nil];
     XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeError);
     XCTAssertNil(response.configuration);
 }
-- (void)testEmptySuccessBodyWithoutETagIsInvalid {
-    for (NSString *tag in @[[NSNull null], @"\"v1\""]) {
+
+#pragma mark - End to end (real service and handler, mocked network)
+
+/// Counts the requests a real service sends through the mocked session.
+- (BSGRemoteConfigHandler *)endToEndHandlerWithSession:(BSGRemoteConfigSessionMock *)session
+                                                 store:(BSGRemoteConfigStore *)store {
+    BSGTestRemoteConfigConfiguration *configuration =
+        [[BSGTestRemoteConfigConfiguration alloc] initWithApiKey:DUMMY_APIKEY_32CHAR_1];
+    configuration.testConfigurationURL = [NSURL URLWithString:@"https://example.com/config"];
+    configuration.appVersion = @"1.0";
+    configuration.bundleVersion = BSGTestBundleVersion;
+    configuration.remoteConfigFirstFetchJitter = 0;
+    BSGRemoteConfigService *service = [BSGRemoteConfigService serviceWithSession:(NSURLSession *)session
+                                                                   configuration:configuration
+                                                                        notifier:[BugsnagNotifier new]
+                                                                          device:[BugsnagDevice new]
+                                                                             app:[BugsnagApp new]];
+    BSGRemoteConfigHandler *handler = [BSGRemoteConfigHandler handlerWithService:service store:store configuration:configuration];
+    handler.isDeviceOffline = ^{ return NO; };
+    handler.completionQueue = nil;
+    return handler;
+}
+- (void)waitFor:(NSTimeInterval)seconds {
+    XCTestExpectation *expectation = [self expectationWithDescription:@"wait"];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [expectation fulfill]; });
+    [self waitForExpectations:@[expectation] timeout:seconds + 5];
+}
+
+- (BSGRemoteConfiguration *)allRulesConfigWithTag:(NSString *)tag expiringIn:(NSTimeInterval)seconds {
+    BSGRemoteConfiguration *config = [BSGRemoteConfiguration configFromJson:@{@"discardRules": @[@{@"matchType": @"ALL"}]}
+                                                                       eTag:tag
+                                                                 expiryDate:[NSDate dateWithTimeIntervalSinceNow:seconds]];
+    config.fetchedAt = [NSDate dateWithTimeIntervalSinceNow:MIN(0, seconds) - 60];
+    return config;
+}
+- (BSGEventDiscardProcessor *)processorForHandler:(BSGRemoteConfigHandler *)handler {
+    BSGEventDiscardProcessor *processor = [BSGEventDiscardProcessor new];
+    processor.source = [BSGEventDiscardRulesetSource sourceWithRemoteConfigHandler:handler
+                                                                discardRuleFactory:[BSGEventDiscardRuleFactory new]];
+    return processor;
+}
+
+- (void)testNotModifiedAfterExpiryKeepsTheCachedConfig {
+    // v1 drops every event. It expires; the request says "I have v1" and the service answers 304 for v1.
+    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+    store.configuration = [self allRulesConfigWithTag:@"\"v1\"" expiringIn:0.5];
+    BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
+    session.statusCode = 304;
+    session.headers = @{@"ETag": @"\"v1\"", @"Cache-Control": @"max-age=3600"};
+    BSGRemoteConfigHandler *handler = [self endToEndHandlerWithSession:session store:store];
+    // Holds the answer, as a real network would, to check what applies while the request is in flight.
+    dispatch_queue_t queue = dispatch_queue_create("com.bugsnag.test.remote-config-304", DISPATCH_QUEUE_SERIAL);
+    handler.completionQueue = queue;
+    dispatch_suspend(queue);
+    BSGEventDiscardProcessor *processor = [self processorForHandler:handler];
+    NSDictionary *event = @{@"exceptions": @[@{@"errorClass": @"E", @"message": @"m"}]};
+
+    XCTAssertTrue([processor shouldDiscardEvent:event], @"v1 applies while valid");
+    XCTAssertEqual(session.requestCount, 0);
+
+    [self waitFor:0.8];
+    // Expired: v1's rules stop, and this error fetches with v1's ETag.
+    XCTAssertFalse([processor shouldDiscardEvent:event], @"no old rules while the request is in flight");
+    XCTAssertEqual(session.requestCount, 1);
+    XCTAssertEqualObjects([session.lastRequest valueForHTTPHeaderField:@"If-None-Match"], @"\"v1\"");
+    XCTAssertEqual(store.configuration.expiryDate.timeIntervalSince1970, 0,
+                   @"the kept file can never look valid again, even with the clock set back");
+    XCTAssertFalse([processor shouldDiscardEvent:event]);
+
+    // The 304 confirms v1: its rules apply again for the 304's max-age, with no failure and no cooldown.
+    NSDate *beforeAnswer = [NSDate date];
+    dispatch_resume(queue);
+    dispatch_sync(queue, ^{});
+    XCTAssertTrue([processor shouldDiscardEvent:event]);
+    BSGRemoteConfiguration *current = [handler currentConfiguration];
+    XCTAssertEqualObjects(current.configurationTag, @"\"v1\"");
+    XCTAssertEqual(current.discardRules.count, 1u);
+    XCTAssertEqualWithAccuracy([current.expiryDate timeIntervalSinceDate:beforeAnswer], 3600, 2);
+    XCTAssertEqualWithAccuracy([store.configuration.expiryDate timeIntervalSinceDate:beforeAnswer], 3600, 2, @"saved");
+    BSGRemoteConfigFetchState *state = [store fetchState];
+    XCTAssertEqual(state.fetchFailureCount, 0);
+    XCTAssertNil(state.nextAllowedFetchAt);
+    XCTAssertFalse(state.attemptInProgress);
+    XCTAssertEqual(session.requestCount, 1);
+}
+
+- (void)testNotModifiedResetsThePreviousFailures {
+    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+    store.configuration = [self allRulesConfigWithTag:@"\"v1\"" expiringIn:-60];
+    [store setFetchStateWithAppVersion:@"1.0" failureCount:3 nextAllowedFetchAt:[NSDate dateWithTimeIntervalSinceNow:-1] attemptInProgress:NO];
+    BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
+    session.statusCode = 304;
+    session.headers = @{@"ETag": @"\"v1\"", @"Cache-Control": @"max-age=0"};
+    BSGRemoteConfigHandler *handler = [self endToEndHandlerWithSession:session store:store];
+
+    NSDate *before = [NSDate date];
+    BSGRemoteConfiguration *current = [handler currentConfiguration];
+    XCTAssertEqualObjects(current.configurationTag, @"\"v1\"");
+    NSTimeInterval lifetime = [current.expiryDate timeIntervalSinceDate:before];
+    XCTAssertGreaterThanOrEqual(lifetime, 60 - 1, @"max-age=0 lasts 60 to 120 seconds");
+    XCTAssertLessThanOrEqual(lifetime, 120 + 1);
+    XCTAssertEqual([store fetchState].fetchFailureCount, 0);
+    XCTAssertNil([store fetchState].nextAllowedFetchAt);
+}
+
+- (void)testNotModifiedThatDoesNotConfirmTheCachedConfigStartsTheCooldown {
+    NSArray<NSDictionary *> *headers = @[
+        @{@"ETag": @"\"v2\"", @"Cache-Control": @"max-age=3600"},
+        @{@"Cache-Control": @"max-age=3600"},
+        @{@"ETag": @"\"v1\""},
+        @{@"ETag": @"\"v1\"", @"Cache-Control": @"max-age=abc"},
+    ];
+    NSDictionary *event = @{@"exceptions": @[@{@"errorClass": @"E", @"message": @"m"}]};
+    for (NSDictionary *header in headers) {
+        BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+        store.configuration = [self allRulesConfigWithTag:@"\"v1\"" expiringIn:-60];
         BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
-        session.statusCode = 200;
-        session.headers = @{@"Cache-Control": @"max-age=60"};
-        BSGRemoteConfigServiceResponse *response =
-            [self responseForSession:session tag:[tag isKindOfClass:[NSString class]] ? (NSString *)tag : nil];
-        XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeError, @"tag = %@", tag);
+        session.statusCode = 304;
+        session.headers = header;
+        BSGRemoteConfigHandler *handler = [self endToEndHandlerWithSession:session store:store];
+        BSGEventDiscardProcessor *processor = [self processorForHandler:handler];
+
+        NSDate *beforeRequest = [NSDate date];
+        XCTAssertFalse([processor shouldDiscardEvent:event], @"%@", header);
+        XCTAssertEqualObjects([session.lastRequest valueForHTTPHeaderField:@"If-None-Match"], @"\"v1\"", @"%@", header);
+        BSGRemoteConfigFetchState *state = [store fetchState];
+        XCTAssertEqual(state.fetchFailureCount, 1, @"%@", header);
+        NSTimeInterval wait = [state.nextAllowedFetchAt timeIntervalSinceDate:beforeRequest];
+        XCTAssertGreaterThanOrEqual(wait, 7.5 * 60 - 1, @"%@", header);
+        XCTAssertLessThanOrEqual(wait, 15 * 60 + 1, @"%@", header);
+
+        // During the cooldown: no request, and v1's rules never come back.
+        for (int i = 0; i < 20; i++) {
+            XCTAssertFalse([processor shouldDiscardEvent:event], @"%@", header);
+            XCTAssertNil([handler currentConfiguration], @"%@", header);
+        }
+        XCTAssertEqual(session.requestCount, 1, @"%@", header);
+        XCTAssertEqual(store.configuration.expiryDate.timeIntervalSince1970, 0, @"%@", header);
+
+        // A relaunch after the cooldown still asks about v1, and never applies it without a confirming 304.
+        [store setFetchStateWithAppVersion:@"1.0" failureCount:1 nextAllowedFetchAt:[NSDate dateWithTimeIntervalSinceNow:-1] attemptInProgress:NO];
+        session.headers = @{@"ETag": @"\"v1\"", @"Cache-Control": @"max-age=3600"};
+        BSGRemoteConfigHandler *relaunched = [self endToEndHandlerWithSession:session store:store];
+        XCTAssertEqualObjects([relaunched currentConfiguration].configurationTag, @"\"v1\"", @"%@", header);
+        XCTAssertEqualObjects([session.lastRequest valueForHTTPHeaderField:@"If-None-Match"], @"\"v1\"", @"%@", header);
+        XCTAssertEqual(session.requestCount, 2, @"%@", header);
     }
 }
-- (void)testNotModifiedWithoutETagKeepsTheRequestTag {
+
+- (void)testNotModifiedWithNothingCachedRetriesOnceThenStartsTheCooldown {
+    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
     BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
     session.statusCode = 304;
-    session.headers = @{@"Cache-Control": @"max-age=3600"};
-    BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:@"\"v1\""];
-    XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeNotModified);
-    XCTAssertEqualObjects(response.configurationTag, @"\"v1\"");
+    session.headers = @{@"ETag": @"\"v1\"", @"Cache-Control": @"max-age=3600"};
+    BSGRemoteConfigHandler *handler = [self endToEndHandlerWithSession:session store:store];
+
+    NSDate *beforeRequest = [NSDate date];
+    XCTAssertNil([handler currentConfiguration]);
+    XCTAssertNil([session.lastRequest valueForHTTPHeaderField:@"If-None-Match"]);
+    // Errors while the retry waits send nothing.
+    [handler currentConfiguration];
+    [self waitFor:0.5];
+    XCTAssertEqual(session.requestCount, 2, @"exactly one retry");
+    XCTAssertNil([session.lastRequest valueForHTTPHeaderField:@"If-None-Match"]);
+    BSGRemoteConfigFetchState *state = [store fetchState];
+    XCTAssertEqual(state.fetchFailureCount, 1);
+    XCTAssertFalse(state.attemptInProgress);
+    NSTimeInterval wait = [state.nextAllowedFetchAt timeIntervalSinceDate:beforeRequest];
+    XCTAssertGreaterThanOrEqual(wait, 7.5 * 60 - 1);
+    XCTAssertLessThanOrEqual(wait, 15 * 60 + 2);
+
+    for (int i = 0; i < 20; i++) {
+        XCTAssertNil([handler currentConfiguration]);
+    }
+    [self waitFor:0.3];
+    XCTAssertEqual(session.requestCount, 2, @"no more requests during the cooldown");
 }
-- (void)testNotModifiedUsesItsOwnETagWhenPresent {
+
+- (void)testNotModifiedWithNothingCachedThenAFullConfigOnTheRetry {
+    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+    BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
+    session.onRequest = ^(NSUInteger requestNumber, BSGRemoteConfigSessionMock *mock) {
+        mock.statusCode = requestNumber == 1 ? 304 : 200;
+        mock.headers = @{@"ETag": @"\"v1\"", @"Cache-Control": @"max-age=3600"};
+    };
+    BSGRemoteConfigHandler *handler = [self endToEndHandlerWithSession:session store:store];
+
+    XCTAssertNil([handler currentConfiguration]);
+    [self waitFor:0.5];
+    XCTAssertEqual(session.requestCount, 2);
+    XCTAssertEqualObjects([handler currentConfiguration].configurationTag, @"\"v1\"");
+    XCTAssertEqual([store fetchState].fetchFailureCount, 0);
+    XCTAssertNil([store fetchState].nextAllowedFetchAt);
+}
+
+- (void)testRetryAfterNotModifiedIsSkippedWhileOffline {
+    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
     BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
     session.statusCode = 304;
-    session.headers = @{@"ETag": @"\"v2\""};
-    BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:@"\"v1\""];
-    XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeNotModified);
-    XCTAssertEqualObjects(response.configurationTag, @"\"v2\"");
+    BSGRemoteConfigHandler *handler = [self endToEndHandlerWithSession:session store:store];
+    __block BOOL offline = NO;
+    handler.isDeviceOffline = ^{ return offline; };
+    session.onRequest = ^(NSUInteger requestNumber, BSGRemoteConfigSessionMock *mock) { offline = YES; };
+
+    XCTAssertNil([handler currentConfiguration]);
+    [self waitFor:0.5];
+    // Offline when the retry is due: nothing is sent and nothing is counted; the next error once online fetches.
+    XCTAssertEqual(session.requestCount, 1);
+    XCTAssertEqual([store fetchState].fetchFailureCount, 0);
+    XCTAssertFalse([store fetchState].attemptInProgress, @"a relaunch must not count the skipped retry as a failure");
+    offline = NO;
+    session.onRequest = nil;
+    session.statusCode = 200;
+    session.headers = @{@"ETag": @"\"v1\"", @"Cache-Control": @"max-age=3600"};
+    XCTAssertEqualObjects([handler currentConfiguration].configurationTag, @"\"v1\"");
+}
+
+- (void)testNoFailureIsRetriedStraightAway {
+    // Each failure starts the cooldown, so 20 errors in a row send exactly one request. (A 304 with nothing cached
+    // is retried once; see testNotModifiedWithNothingCachedRetriesOnceThenStartsTheCooldown.)
+    NSArray<void (^)(BSGRemoteConfigSessionMock *)> *failures = @[
+        ^(BSGRemoteConfigSessionMock *m) { m.statusCode = 400; },
+        ^(BSGRemoteConfigSessionMock *m) { m.statusCode = 429; m.headers = @{@"Retry-After": @"1"}; },
+        ^(BSGRemoteConfigSessionMock *m) { m.statusCode = 500; },
+        ^(BSGRemoteConfigSessionMock *m) { m.statusCode = 503; m.headers = @{@"Retry-After": @"0"}; },
+        ^(BSGRemoteConfigSessionMock *m) { m.statusCode = 200; m.headers = @{@"Cache-Control": @"max-age=60"}; },
+        ^(BSGRemoteConfigSessionMock *m) { m.statusCode = 200; m.headers = @{@"ETag": @"\"v1\""}; },
+        ^(BSGRemoteConfigSessionMock *m) { m.statusCode = 200; m.headers = @{@"ETag": @"\"v1\"", @"Cache-Control": @"max-age=60"};
+                                            m.body = [@"[1]" dataUsingEncoding:NSUTF8StringEncoding]; },
+        ^(BSGRemoteConfigSessionMock *m) { m.error = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorTimedOut userInfo:nil]; },
+        ^(BSGRemoteConfigSessionMock *m) { m.error = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorNetworkConnectionLost userInfo:nil]; },
+        ^(BSGRemoteConfigSessionMock *m) { m.error = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCannotFindHost userInfo:nil]; },
+    ];
+    for (NSUInteger i = 0; i < failures.count; i++) {
+        BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
+        failures[i](session);
+        BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+        BSGRemoteConfigHandler *handler = [self endToEndHandlerWithSession:session store:store];
+
+        XCTAssertNil([handler currentConfiguration], @"failure %lu", (unsigned long)i);
+        XCTAssertNotNil(session.lastRequest, @"failure %lu", (unsigned long)i);
+        session.lastRequest = nil;
+        for (int error = 0; error < 20; error++) {
+            XCTAssertNil([handler currentConfiguration], @"failure %lu", (unsigned long)i);
+        }
+        XCTAssertNil(session.lastRequest, @"failure %lu: no second request", (unsigned long)i);
+        XCTAssertEqual([store fetchState].fetchFailureCount, 1, @"failure %lu", (unsigned long)i);
+        XCTAssertGreaterThan([store fetchState].nextAllowedFetchAt.timeIntervalSinceNow, 7 * 60, @"failure %lu", (unsigned long)i);
+    }
+}
+
+- (void)testNoInternetIsNeverRetriedWithoutANewError {
+    // Not a failure, but nothing retries it by itself: only the next error sends a request.
+    BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
+    session.error = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorNotConnectedToInternet userInfo:nil];
+    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+    BSGRemoteConfigHandler *handler = [self endToEndHandlerWithSession:session store:store];
+
+    XCTAssertNil([handler currentConfiguration]);
+    XCTAssertNotNil(session.lastRequest);
+    session.lastRequest = nil;
+    [self waitFor:1.0];
+    XCTAssertNil(session.lastRequest, @"no request without a new error");
+    XCTAssertEqual([store fetchState].fetchFailureCount, 0);
+    XCTAssertNil([store fetchState].nextAllowedFetchAt);
 }
 @end

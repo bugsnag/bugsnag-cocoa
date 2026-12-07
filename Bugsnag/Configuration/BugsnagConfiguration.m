@@ -128,8 +128,10 @@ static NSURLSession *getConfigDefaultURLSession(void) {
     [copy setFileBackupSupport:self.fileBackupSupport];
     [copy setPlugins:[self.plugins mutableCopyWithZone:zone]];
     [copy setReleaseStage:self.releaseStage];
+    [copy setRemoteConfigUpdateInterval:self.remoteConfigUpdateInterval];
+    [copy setRemoteConfigUpdateTolerance:self.remoteConfigUpdateTolerance];
     [copy setRemoteConfigFirstFetchJitter:self.remoteConfigFirstFetchJitter];
-    [copy setRemoteConfigMinimumLifetime:self.remoteConfigMinimumLifetime];
+    [copy setRemoteConfigShortLifetimePadding:self.remoteConfigShortLifetimePadding];
     copy.session = self.session; // NSURLSession does not declare conformance to NSCopying
 #if BSG_HAVE_MACH_THREADS
     [copy setSendThreads:self.sendThreads];
@@ -214,7 +216,7 @@ static NSURLSession *getConfigDefaultURLSession(void) {
     _remoteConfigUpdateInterval = 86400;
     _remoteConfigUpdateTolerance = 7200;
     _remoteConfigFirstFetchJitter = 10;
-    _remoteConfigMinimumLifetime = 15 * 60;
+    _remoteConfigShortLifetimePadding = 60;
 #if BSG_HAVE_MACH_THREADS
     _sendThreads = BSGThreadSendPolicyAlways;
 #else
@@ -385,11 +387,19 @@ static NSURLSession *getConfigDefaultURLSession(void) {
     _apiKey = [apiKey copy];
 
     if (!self.endpoints.isCustom) {
-        self.endpoints = [BugsnagEndpointConfiguration defaultForApiKey:apiKey ?: @""];
+        // Only the notify and session endpoints depend on the API key (Hub keys use other hosts). Replacing the
+        // whole endpoint configuration would also reset the configuration endpoint, turning remote config back on
+        // after it was disabled, or pointing it back at the default service after it was customised.
+        BugsnagEndpointConfiguration *defaults = [BugsnagEndpointConfiguration defaultForApiKey:apiKey ?: @""];
+        self.endpoints.notify = defaults.notify;
+        self.endpoints.sessions = defaults.sessions;
     }
 }
 
 - (void)setEndpoints:(BugsnagEndpointConfiguration *)endpoints {
+    // Read before the fields are copied: `endpoints` can be the object being updated, and setting its configuration
+    // below marks it explicit.
+    BOOL configurationIsExplicit = endpoints.configurationIsExplicit;
     if ([self isValidURLString:endpoints.notify]) {
         _endpoints.notify = [endpoints.notify copy];
     } else {
@@ -403,12 +413,16 @@ static NSURLSession *getConfigDefaultURLSession(void) {
         bsg_log_err(@"Invalid URL supplied for session endpoint");
         _endpoints.sessions = @"";
     }
-    if ([self isValidURLString:endpoints.configuration]) {
+    if (endpoints.configuration == nil) {
+        // No configuration endpoint (as from -initWithNotify:sessions:) turns remote config off; it is not an error.
+        _endpoints.configuration = @"";
+    } else if ([self isValidURLString:endpoints.configuration]) {
         _endpoints.configuration = [endpoints.configuration copy];
     } else {
         bsg_log_err(@"Invalid URL supplied for configuration endpoint");
         _endpoints.configuration = @"";
     }
+    _endpoints.configurationIsExplicit = configurationIsExplicit;
 }
 
 - (BOOL)isValidURLString:(NSString *)URLString {
@@ -480,11 +494,16 @@ static NSURLSession *getConfigDefaultURLSession(void) {
 
 - (NSURL *)configurationURL {
     NSString *configurationUrlString = self.endpoints.configuration;
-    if (!configurationUrlString) {
+    if (!configurationUrlString.length) {
         return nil;
     }
-    return self.endpoints.configuration
-        .length ? [NSURL URLWithString:configurationUrlString] : nil;
+    if (!self.endpoints.notifiesHostedService && !self.endpoints.configurationIsExplicit) {
+        // The app sends events to its own servers (On-Premise, or a proxy) but left the configuration endpoint at
+        // its default, the hosted service. Fetching from it would send the app's API key, app and device details
+        // there, and its rules could discard the app's events, so remote config stays off unless the app sets it.
+        return nil;
+    }
+    return [NSURL URLWithString:configurationUrlString];
 }
 
 - (BOOL)shouldDiscardErrorClass:(NSString *)errorClass {

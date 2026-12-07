@@ -31,14 +31,19 @@ typedef NS_ENUM(NSInteger, HTTPStatusCode) {
     HTTPStatusCodeTooManyRequests = 429,
 };
 
+NSString * const BSGInternalRequestPropertyKey = @"com.bugsnag.internal-request";
+
 void BSGPostJSONData(NSURLSession *URLSession,
                      NSData *data,
                      NSDictionary<BugsnagHTTPHeaderName, NSString *> *headers,
                      NSURL *url,
                      void (^ completionHandler)(BSGDeliveryStatus status, NSError *_Nullable error)) {
-    
+
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:15];
     request.HTTPMethod = @"POST";
+    // Without this, BugsnagNetworkRequestPlugin reports a failed upload as an HTTPError event, which is itself
+    // uploaded (and can fail again), filling the event store and pushing out older events.
+    [NSURLProtocol setProperty:@YES forKey:BSGInternalRequestPropertyKey inRequest:request];
     [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
     [request setValue:BSGIntegrityHeaderValue(data) forHTTPHeaderField:BugsnagHTTPHeaderNameIntegrity];
     [request setValue:[BSG_RFC3339DateTool stringFromDate:[NSDate date]] forHTTPHeaderField:BugsnagHTTPHeaderNameSentAt];

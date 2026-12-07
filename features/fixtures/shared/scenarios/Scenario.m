@@ -82,8 +82,8 @@ static __weak Scenario *currentScenario;
     self.config.endpoints.configuration = nil;
     // Fetch remote config as soon as it is needed so scenario timings are deterministic.
     [self.config setValue:@0 forKey:@"remoteConfigFirstFetchJitter"];
-    // The expiry scenarios use configs that last a few seconds.
-    [self.config setValue:@0 forKey:@"remoteConfigMinimumLifetime"];
+    // The expiry scenarios use configs that last a few seconds, so short max-ages are not lengthened.
+    [self.config setValue:@0 forKey:@"remoteConfigShortLifetimePadding"];
 #if !TARGET_OS_WATCH
     self.config.enabledErrorTypes.ooms = NO;
 #endif
