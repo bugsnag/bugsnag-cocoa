@@ -230,8 +230,15 @@ static BOOL BSGRemoteConfigIsUsable(BSGRemoteConfiguration *config) {
     NSString *etag = nil;
     @synchronized (self) {
         if (self.isDeviceOffline()) {
-            // The network went away during the first-fetch delay.
+            // The network went away during the first-fetch delay or before the retry after a 304. Not a failure.
             bsg_log_debug(@"Skipping remote config fetch because there is no network connection");
+            if (self.fetchState.attemptInProgress) {
+                // Set by the request before the retry: clear it, or the next launch would count it as a failure.
+                self.fetchState.attemptInProgress = NO;
+                if (![self persistFetchState]) {
+                    [self.store clearFetchState];
+                }
+            }
             self.isLoadingRemoteConfig = NO;
             return;
         }

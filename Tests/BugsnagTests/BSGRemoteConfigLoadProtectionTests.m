@@ -1665,7 +1665,7 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     XCTAssertNil([session.lastRequest valueForHTTPHeaderField:@"If-None-Match"], @"nothing cached, no ETag");
     XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeSuccess);
 
-    for (NSString *blank in @[@"", @"  "]) {
+    for (NSString *blank in @[@"", @"  ", @"\"v1\"\r\nX-Injected: 1", @"\"v\t1\""]) {
         [self responseForSession:session tag:blank];
         XCTAssertNil([session.lastRequest valueForHTTPHeaderField:@"If-None-Match"]);
     }
@@ -2226,6 +2226,7 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     // Offline when the retry is due: nothing is sent and nothing is counted; the next error once online fetches.
     XCTAssertEqual(session.requestCount, 1);
     XCTAssertEqual([store fetchState].fetchFailureCount, 0);
+    XCTAssertFalse([store fetchState].attemptInProgress, @"a relaunch must not count the skipped retry as a failure");
     offline = NO;
     session.onRequest = nil;
     session.statusCode = 200;

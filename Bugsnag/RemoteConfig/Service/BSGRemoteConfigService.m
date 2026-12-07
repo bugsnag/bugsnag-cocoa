@@ -147,7 +147,10 @@ static BOOL BSGIsNetworkUnavailableError(NSError *error) {
         return;
     }
     NSString *sentETag = [etag stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (sentETag.length == 0) {
+    // The ETag is read back from the cache file and sent as a header, so never send one with control characters
+    // (a line break would start another header).
+    if (sentETag.length == 0 ||
+        [sentETag rangeOfCharacterFromSet:[NSCharacterSet controlCharacterSet]].location != NSNotFound) {
         sentETag = nil;
     }
     NSURLRequest *request = [self requestWithUrl:configUrl etag:sentETag];
