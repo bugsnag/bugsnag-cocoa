@@ -402,7 +402,10 @@ static BOOL BSGIsNetworkUnavailableError(NSError *error) {
     request.HTTPMethod = @"GET";
     request.cachePolicy = NSURLRequestReloadIgnoringCacheData;
     request.timeoutInterval = RequestTimeoutInterval;
-    
+    // The request goes through the shared session, which BugsnagNetworkRequestPlugin traces; without this a failed
+    // fetch would appear as an HTTPError (and every fetch as a breadcrumb) in the app's own project.
+    [NSURLProtocol setProperty:@YES forKey:BSGInternalRequestPropertyKey inRequest:request];
+
     return request;
 }
 

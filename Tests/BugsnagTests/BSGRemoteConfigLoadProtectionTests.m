@@ -10,6 +10,7 @@
 #import "BSGRemoteConfigHandler.h"
 #import "BSGRemoteConfigService.h"
 #import "BSGRemoteConfigStore.h"
+#import "BugsnagApiClient.h"
 #import "BSGFileLocations.h"
 #import "BSGEventDiscardProcessor.h"
 #import "BSGEventDiscardRulesetSource.h"
@@ -1679,6 +1680,15 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     device.id = @"5f0c"; // same dummy device ID as EventApiValidationTest
     [self responseForSession:session tag:nil device:device];
     XCTAssertEqualObjects([session.lastRequest valueForHTTPHeaderField:@"Bugsnag-Device-Id"], device.id);
+}
+- (void)testRequestIsMarkedAsTheSDKsOwnForTheNetworkRequestPlugin {
+    BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
+    session.statusCode = 200;
+    [self responseForSession:session tag:nil];
+    // The literal is the key BugsnagNetworkRequestPlugin checks, so a rename on one side fails here.
+    XCTAssertEqualObjects(BSGInternalRequestPropertyKey, @"com.bugsnag.internal-request");
+    XCTAssertEqualObjects([NSURLProtocol propertyForKey:@"com.bugsnag.internal-request" inRequest:session.lastRequest], @YES);
+    XCTAssertNil([session.lastRequest valueForHTTPHeaderField:@"com.bugsnag.internal-request"], @"the mark is not sent");
 }
 - (void)testRequestOmitsDeviceIdHeaderWithoutDeviceId {
     for (NSString *deviceId in @[[NSNull null], @""]) {
