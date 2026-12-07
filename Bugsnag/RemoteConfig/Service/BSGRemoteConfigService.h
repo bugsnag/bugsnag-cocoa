@@ -21,6 +21,9 @@ FOUNDATION_EXPORT NSTimeInterval const BSGRemoteConfigShortMaxAge;
 
 typedef NS_ENUM(NSUInteger, BSGRemoteConfigServiceResponseType) {
     BSGRemoteConfigServiceResponseTypeSuccess,
+    /// A 304 that confirms the config whose ETag the request sent is still current. Only returned when the 304
+    /// carries that same ETag and a valid max-age; `expiryDate` is when the confirmed config now expires.
+    BSGRemoteConfigServiceResponseTypeNotModified,
     BSGRemoteConfigServiceResponseTypeError,
 };
 
@@ -29,6 +32,11 @@ typedef NS_ENUM(NSUInteger, BSGRemoteConfigServiceResponseType) {
 @property (nonatomic) BSGRemoteConfigServiceResponseType type;
 @property (nonatomic, nullable) BSGRemoteConfiguration *configuration;
 @property (nonatomic, nullable) NSError *error;
+/// For a NotModified response: the ETag it confirmed and when that config now expires.
+@property (nonatomic, nullable, copy) NSString *configurationTag;
+@property (nonatomic, nullable) NSDate *expiryDate;
+/// The request sent no ETag (nothing was cached) and still got a 304, so there is no config to keep.
+@property (nonatomic) BOOL notModifiedWithoutCachedConfig;
 /// The system did not send the request because the device had no usable connection ("no internet", or roaming or
 /// mobile data turned off for the app). Not a failure. Any other error, including a connection lost or a timeout
 /// after the request was sent, is a failure.
@@ -49,10 +57,15 @@ NS_ASSUME_NONNULL_BEGIN
                                app:(BugsnagApp *)app;
 
 /**
- * Requests the full config. The request never sends an ETag (If-None-Match): a config is only fetched when none
- * is valid, so the response is always a full config (200) or a failure. A 304 is treated as a failure.
+ * Requests the config. When `etag` is given (the ETag of the expired config still cached on the device) it is sent
+ * as If-None-Match, so the service can answer 304 to say that config is still current:
+ * - 200 with an ETag and a valid max-age: Success, a new config.
+ * - 304 with the same ETag and a valid max-age: NotModified, keep the cached config until the new expiry.
+ * - 304 with another or no ETag, or without a valid max-age: Error.
+ * - 304 when no ETag was sent: Error with notModifiedWithoutCachedConfig set.
  */
-- (void)loadRemoteConfigWithCompletion:(BSGRemoteConfigServiceCompletion)completion;
+- (void)loadRemoteConfigWithETag:(nullable NSString *)etag
+                      completion:(BSGRemoteConfigServiceCompletion)completion;
 
 /**
  * How long a config lasts for the max-age (in seconds) its 200 response gave, with P the configuration's

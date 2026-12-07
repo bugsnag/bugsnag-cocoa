@@ -24,12 +24,14 @@ static NSString *PayloadVersionParam = @"payloadVersion";
 
 static NSString *ContentTypeHeader = @"Content-Type";
 static NSString *ETagHeader = @"ETag";
+static NSString *IfNoneMatchHeader = @"If-None-Match";
 static NSString *CacheControlHeader = @"Cache-Control";
 static NSString *CacheControlMaxAgeDirective = @"max-age";
 // Identifies the device in the config service's logs.
 static NSString *DeviceIdHeader = @"Bugsnag-Device-Id";
 
 static const NSInteger HTTPStatusCodeOK = 200;
+static const NSInteger HTTPStatusCodeNotModified = 304;
 
 static const NSTimeInterval RequestTimeoutInterval = 30;
 
@@ -46,6 +48,17 @@ static NSString *_Nullable BSGHeaderValue(NSDictionary<id, id> *headers, NSStrin
         }
     }
     return nil;
+}
+
+// Whether two ETags name the same version. The weak prefix ("W/") is ignored, as If-None-Match does (RFC 9110
+// section 13.1.2), so a 304 that marks the ETag weak still confirms the config.
+static BOOL BSGETagsMatch(NSString *_Nullable first, NSString *_Nullable second) {
+    NSCharacterSet *whitespace = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    NSString *a = [first stringByTrimmingCharactersInSet:whitespace];
+    NSString *b = [second stringByTrimmingCharactersInSet:whitespace];
+    if ([a hasPrefix:@"W/"]) { a = [a substringFromIndex:2]; }
+    if ([b hasPrefix:@"W/"]) { b = [b substringFromIndex:2]; }
+    return a.length > 0 && [a isEqualToString:b];
 }
 
 // The device has no usable connection, so the request never reached the config service.
@@ -127,24 +140,30 @@ static BOOL BSGIsNetworkUnavailableError(NSError *error) {
     return self;
 }
 
-- (void)loadRemoteConfigWithCompletion:(BSGRemoteConfigServiceCompletion)completion {
+- (void)loadRemoteConfigWithETag:(NSString *)etag completion:(BSGRemoteConfigServiceCompletion)completion {
     NSURL *configUrl = self.configuration.configurationURL;
     if (!configUrl) {
         completion([BSGRemoteConfigServiceResponse responseWithError:[self noUrlError]]);
         return;
     }
-    NSURLRequest *request = [self requestWithUrl:configUrl];
+    NSString *sentETag = [etag stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (sentETag.length == 0) {
+        sentETag = nil;
+    }
+    NSURLRequest *request = [self requestWithUrl:configUrl etag:sentETag];
     if (!request) {
         completion([BSGRemoteConfigServiceResponse responseWithError:[self requestBuildingError]]);
         return;
     }
     [self downloadRemoteConfigWithRequest:request
+                                 sentETag:sentETag
                                completion:completion];
 }
 
 #pragma mark - Helpers
 
 - (void)downloadRemoteConfigWithRequest:(NSURLRequest *)request
+                               sentETag:(NSString *)sentETag
                              completion:(BSGRemoteConfigServiceCompletion)completion {
     __weak typeof(self) weakSelf = self;
     [[self.session dataTaskWithRequest:request
@@ -174,9 +193,12 @@ static BOOL BSGIsNetworkUnavailableError(NSError *error) {
             return;
         }
         NSHTTPURLResponse *httpResponse = (NSHTTPURLResponse *)response;
-        // Only a 200 carries a config. The request sends no ETag, so a 304 (from a proxy, say) confirms nothing
-        // and is a failure like any other status. A Retry-After header is ignored: every failure waits for the
-        // retry backoff.
+        if (httpResponse.statusCode == HTTPStatusCodeNotModified) {
+            completion([strongSelf notModifiedResponseFor:httpResponse sentETag:sentETag]);
+            return;
+        }
+        // Only a 200 carries a new config; every other status is a failure. A Retry-After header is ignored:
+        // every failure waits for the retry backoff.
         if (httpResponse.statusCode != HTTPStatusCodeOK) {
             completion([BSGRemoteConfigServiceResponse responseWithError:
                         [strongSelf unexpectedResponseErrorWithStatusCode:httpResponse.statusCode]]);
@@ -230,6 +252,35 @@ static BOOL BSGIsNetworkUnavailableError(NSError *error) {
             completion([BSGRemoteConfigServiceResponse responseWithError:[strongSelf configNotValidError]]);
         }
     }] resume];
+}
+
+// A 304 only keeps the cached config when it confirms the exact version the request asked about and says how long
+// it now lasts. Anything else confirms nothing, so it is a failure.
+- (BSGRemoteConfigServiceResponse *)notModifiedResponseFor:(NSHTTPURLResponse *)httpResponse sentETag:(NSString *)sentETag {
+    NSError *error = [self unexpectedResponseErrorWithStatusCode:httpResponse.statusCode];
+    if (!sentETag) {
+        bsg_log_debug(@"Remote config response is 304 but no config is cached");
+        BSGRemoteConfigServiceResponse *response = [BSGRemoteConfigServiceResponse responseWithError:error];
+        response.notModifiedWithoutCachedConfig = YES;
+        return response;
+    }
+    NSString *etag = BSGHeaderValue(httpResponse.allHeaderFields, ETagHeader);
+    if (!BSGETagsMatch(etag, sentETag)) {
+        bsg_log_debug(@"Remote config response is 304 without the cached config's ETag; ignoring it");
+        return [BSGRemoteConfigServiceResponse responseWithError:error];
+    }
+    NSTimeInterval maxAge = [BSGRemoteConfigService maxAgeFromCacheControl:
+                             BSGHeaderValue(httpResponse.allHeaderFields, CacheControlHeader)];
+    if (maxAge < 0) {
+        bsg_log_debug(@"Remote config response is 304 without a valid Cache-Control max-age; ignoring it");
+        return [BSGRemoteConfigServiceResponse responseWithError:error];
+    }
+    double randomFraction = (double)arc4random() / (double)UINT32_MAX;
+    BSGRemoteConfigServiceResponse *response = [BSGRemoteConfigServiceResponse new];
+    response.type = BSGRemoteConfigServiceResponseTypeNotModified;
+    response.configurationTag = sentETag;
+    response.expiryDate = [NSDate dateWithTimeIntervalSinceNow:[self lifetimeForMaxAge:maxAge randomFraction:randomFraction]];
+    return response;
 }
 
 - (NSError *)noUrlError {
@@ -300,8 +351,11 @@ static BOOL BSGIsNetworkUnavailableError(NSError *error) {
     return -1;
 }
 
-- (NSURLRequest *)requestWithUrl:(NSURL *)url {
+- (NSURLRequest *)requestWithUrl:(NSURL *)url etag:(NSString *)etag {
     NSMutableDictionary *headers = [NSMutableDictionary dictionary];
+    if (etag) {
+        headers[IfNoneMatchHeader] = etag;
+    }
     headers[ContentTypeHeader] = @"application/json";
     headers[BugsnagHTTPHeaderNameApiKey] = self.configuration.apiKey;
     headers[BugsnagHTTPHeaderNameNotifierName] = self.notifier.name;

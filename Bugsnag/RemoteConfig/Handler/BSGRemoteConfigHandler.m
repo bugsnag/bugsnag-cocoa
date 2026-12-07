@@ -47,6 +47,13 @@ static BOOL BSGRemoteConfigDeviceIsOffline(void) {
 @property (nonatomic, strong) BSGRemoteConfigStore *store;
 @property (nonatomic, strong) BugsnagConfiguration *configuration;
 @property (nonatomic, strong) BSGRemoteConfiguration *remoteConfig;
+/// The expired config still cached, kept only so its ETag can be sent (If-None-Match) and a 304 can confirm it.
+/// Its rules never apply until a 304 renews it.
+@property (nonatomic, strong) BSGRemoteConfiguration *expiredConfig;
+/// The ETag sent with the request in flight, or nil when none was sent.
+@property (nonatomic, copy) NSString *requestedETag;
+/// Whether the attempt in progress has already used its one retry after a 304 with nothing cached.
+@property (nonatomic) BOOL didRetryAfterNotModified;
 @property (nonatomic, strong) BSGRemoteConfigFetchState *fetchState;
 @property (nonatomic) NSUInteger configurationGeneration;
 @property (nonatomic) BOOL didReadLocalConfig;
@@ -200,6 +207,7 @@ static BOOL BSGRemoteConfigIsUsable(BSGRemoteConfiguration *config) {
             return;
         }
         self.isLoadingRemoteConfig = YES;
+        self.didRetryAfterNotModified = NO;
         if ([self shouldDelayFetch]) {
             double randomFraction = (double)arc4random() / (double)UINT32_MAX;
             firstFetchDelay = MAX(0, self.configuration.remoteConfigFirstFetchJitter) * randomFraction;
@@ -219,6 +227,7 @@ static BOOL BSGRemoteConfigIsUsable(BSGRemoteConfiguration *config) {
 }
 
 - (void)sendRemoteConfigRequest {
+    NSString *etag = nil;
     @synchronized (self) {
         if (self.isDeviceOffline()) {
             // The network went away during the first-fetch delay.
@@ -229,9 +238,12 @@ static BOOL BSGRemoteConfigIsUsable(BSGRemoteConfiguration *config) {
         // Persisted before the request so an attempt interrupted by process death is counted as a failure on next launch.
         self.fetchState.attemptInProgress = YES;
         [self persistFetchState];
+        // Sent so the service can answer 304 if the expired cached config is still current.
+        self.requestedETag = self.expiredConfig.configurationTag.length > 0 ? self.expiredConfig.configurationTag : nil;
+        etag = self.requestedETag;
     }
-    // One request per attempt: whatever the outcome, no second request is sent straight away.
-    [self.service loadRemoteConfigWithCompletion:^(BSGRemoteConfigServiceResponse *response) {
+    // One request per attempt; the only second request is the single delayed retry after a 304 with nothing cached.
+    [self.service loadRemoteConfigWithETag:etag completion:^(BSGRemoteConfigServiceResponse *response) {
         // The completion runs on the URL session's delegate queue, which the host app's own requests on the
         // shared session also use. Handling the result takes the lock and writes files, so do it elsewhere.
         dispatch_queue_t queue = self.completionQueue;
@@ -257,35 +269,45 @@ static BOOL BSGRemoteConfigIsUsable(BSGRemoteConfiguration *config) {
     @synchronized (self) {
         BOOL didSucceed = NO;
         switch (response.type) {
-            case BSGRemoteConfigServiceResponseTypeSuccess: {
+            case BSGRemoteConfigServiceResponseTypeSuccess:
                 if (response.configuration == nil) {
                     bsg_log_debug(@"Received invalid remote config");
                     break;
                 }
-                response.configuration.fetchedAt = [NSDate date];
-                BSGRemoteConfiguration *storedConfiguration = [self.store saveConfiguration:response.configuration];
-                if (storedConfiguration) {
-                    self.remoteConfig = storedConfiguration;
-                } else {
-                    // The new config applies for this run. A file can only hold an older config, which has expired (a
-                    // fetch is only made when no valid config is cached) or was fetched while the clock was ahead.
-                    // Remove it anyway, so a later clock change cannot make it apply again. Removing a file usually
-                    // works even when the disk is too full to write one, but not when the directory is read-only; the
-                    // old config then stays on disk, but its rules still never apply.
-                    bsg_log_warn(@"Unable to persist remote config; it will be used until the app exits");
-                    self.remoteConfig = response.configuration;
-                    [self.store clear];
-                }
+                [self applyFetchedConfiguration:response.configuration];
                 didSucceed = YES;
+                break;
+            case BSGRemoteConfigServiceResponseTypeNotModified: {
+                // The service checked the 304 carries the ETag that was sent; check it is still the cached config's.
+                BSGRemoteConfiguration *expired = self.expiredConfig;
+                if (!expired || !response.expiryDate || !self.requestedETag ||
+                    ![response.configurationTag isEqualToString:self.requestedETag] ||
+                    ![expired.configurationTag isEqualToString:self.requestedETag]) {
+                    bsg_log_debug(@"Received a 304 that does not match the cached remote config");
+                    break;
+                }
+                // The service confirmed the cached config is unchanged: its rules apply again until the new expiry.
+                BSGRemoteConfiguration *renewed = [BSGRemoteConfiguration configFromJson:[expired toJson]];
+                renewed.expiryDate = response.expiryDate;
+                if (renewed) {
+                    [self applyFetchedConfiguration:renewed];
+                    didSucceed = YES;
+                }
                 break;
             }
             case BSGRemoteConfigServiceResponseTypeError:
                 break;
         }
+        self.requestedETag = nil;
         if (didSucceed) {
             [self recordFetchSuccess];
         } else if (response.networkUnavailable) {
             [self recordNoConnection];
+        } else if (response.notModifiedWithoutCachedConfig && !self.didRetryAfterNotModified) {
+            // A 304 with nothing cached confirms nothing. Ask once more for the full config after a random delay;
+            // if that also fails, the cooldown starts. The attempt stays in progress until then.
+            [self retryAfterNotModifiedWithoutCachedConfig];
+            return;
         } else {
             // Every other failure starts the cooldown, including a request that was sent and then failed because
             // the device lost its network (or timed out) before the answer arrived.
@@ -293,6 +315,39 @@ static BOOL BSGRemoteConfigIsUsable(BSGRemoteConfiguration *config) {
         }
         self.isLoadingRemoteConfig = NO;
     }
+}
+
+// Must be called with the lock held.
+- (void)applyFetchedConfiguration:(BSGRemoteConfiguration *)configuration {
+    configuration.fetchedAt = [NSDate date];
+    self.expiredConfig = nil;
+    BSGRemoteConfiguration *storedConfiguration = [self.store saveConfiguration:configuration];
+    if (storedConfiguration) {
+        self.remoteConfig = storedConfiguration;
+    } else {
+        // The config applies for this run. A file can only hold an older config, which has expired (a fetch is only
+        // made when no valid config is cached) or was fetched while the clock was ahead. Remove it anyway, so a later
+        // clock change cannot make it apply again. Removing a file usually works even when the disk is too full to
+        // write one, but not when the directory is read-only; the old config then stays on disk, but its rules still
+        // never apply.
+        bsg_log_warn(@"Unable to persist remote config; it will be used until the app exits");
+        self.remoteConfig = configuration;
+        [self.store clear];
+    }
+}
+
+// Must be called with the lock held. The one retry of an attempt, sent after a random 0 to
+// remoteConfigFirstFetchJitter seconds (10 by default), and always asynchronously.
+- (void)retryAfterNotModifiedWithoutCachedConfig {
+    self.didRetryAfterNotModified = YES;
+    double randomFraction = (double)arc4random() / (double)UINT32_MAX;
+    NSTimeInterval delay = MAX(0, self.configuration.remoteConfigFirstFetchJitter) * randomFraction;
+    bsg_log_debug(@"Remote config response is 304 but no config is cached; asking again in %.1f s", delay);
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        [weakSelf sendRemoteConfigRequest];
+    });
 }
 
 - (void)loadLocalConfigIfNeeded {
@@ -364,17 +419,38 @@ static BOOL BSGRemoteConfigIsUsable(BSGRemoteConfiguration *config) {
             if (BSGRemoteConfigWasFetchedWhileClockWasAhead(self.remoteConfig)) {
                 bsg_log_debug(@"Remote config was fetched while the device clock was ahead; fetching it again");
             }
-            // Remove the file too: otherwise, if the device clock is set back, a relaunch would read it as valid and
-            // apply its old rules again.
-            [self.store clear];
+            if (self.remoteConfig.configurationTag.length > 0) {
+                // Its rules stop now. It is kept only so the next request can send its ETag and a 304 can renew it.
+                [self keepExpiredConfig:self.remoteConfig];
+            } else {
+                [self.store clear];
+            }
         }
         self.remoteConfig = nil;
     }
 }
 
+// Keeps an expired config for its ETag. The file is rewritten with an expiry long past, so setting the device clock
+// back can never make it look valid on a later launch: only a 304 brings its rules back.
+- (void)keepExpiredConfig:(BSGRemoteConfiguration *)config {
+    NSDate *longPast = [NSDate dateWithTimeIntervalSince1970:0];
+    if ([config.expiryDate compare:longPast] == NSOrderedDescending) {
+        BSGRemoteConfiguration *expired = [BSGRemoteConfiguration configFromJson:[config toJson]];
+        expired.expiryDate = longPast;
+        if (expired && [self.store saveConfiguration:expired]) {
+            config = expired;
+        } else {
+            // It can still be renewed during this run, but its file must not outlive it.
+            [self.store clear];
+        }
+    }
+    self.expiredConfig = config;
+}
+
 - (void)clearLocalStore {
     [self.store clear];
     self.remoteConfig = nil;
+    self.expiredConfig = nil;
     self.didClearLocalStore = YES;
 }
 
