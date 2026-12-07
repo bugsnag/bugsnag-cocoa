@@ -23,26 +23,17 @@ static NSString *AppIdQueryParam = @"appId";
 static NSString *PayloadVersionParam = @"payloadVersion";
 
 static NSString *ContentTypeHeader = @"Content-Type";
-static NSString *IfNoneMatchHeader = @"If-None-Match";
 static NSString *ETagHeader = @"ETag";
 static NSString *CacheControlHeader = @"Cache-Control";
 static NSString *CacheControlMaxAgeDirective = @"max-age";
-static NSString *RetryAfterHeader = @"Retry-After";
 // Identifies the device in the config service's logs.
 static NSString *DeviceIdHeader = @"Bugsnag-Device-Id";
 
-static const NSInteger HTTPStatusCodeNotModified = 304;
 static const NSInteger HTTPStatusCodeOK = 200;
 
 static const NSTimeInterval RequestTimeoutInterval = 30;
 
-// The longest a fetched config is used before it is fetched again, whatever max-age says, so a wrong or very
-// long max-age cannot keep a bad rule (such as discarding every event) on devices indefinitely.
-NSTimeInterval const BSGRemoteConfigMaximumLifetime = 7 * 24 * 60 * 60;
-
-// Each cached config's lifetime is shortened by a random fraction up to this value, so devices that fetched
-// together do not all expire, and refresh, at the same moment.
-static const double ExpiryJitterFraction = 0.1;
+NSTimeInterval const BSGRemoteConfigShortMaxAge = 60;
 
 NSString * const BSGRemoteConfigPayloadVersion = @"1";
 
@@ -75,41 +66,21 @@ static BOOL BSGIsNetworkUnavailableError(NSError *error) {
 @implementation BSGRemoteConfigServiceResponse
 
 + (instancetype)responseWithConfig:(BSGRemoteConfiguration *)config {
-    return [[self alloc] initWithType:BSGRemoteConfigServiceResponseTypeSuccess
-                               config:config
-                                error:nil
-                     configurationTag:config.configurationTag
-                           expiryDate:config.expiryDate];
+    return [[self alloc] initWithType:BSGRemoteConfigServiceResponseTypeSuccess config:config error:nil];
 }
 
 + (instancetype)responseWithError:(NSError *)error {
-    return [[self alloc] initWithType:BSGRemoteConfigServiceResponseTypeError
-                               config:nil
-                                error:error
-                     configurationTag:nil
-                           expiryDate:nil];
-}
-
-+ (instancetype)responseWithNewExpiryDate:(NSDate *)expiryDate configurationTag:(NSString *)configurationTag {
-    return [[self alloc] initWithType:BSGRemoteConfigServiceResponseTypeNotModified
-                               config:nil
-                                error:nil
-                     configurationTag:configurationTag
-                           expiryDate:expiryDate];
+    return [[self alloc] initWithType:BSGRemoteConfigServiceResponseTypeError config:nil error:error];
 }
 
 - (instancetype)initWithType:(BSGRemoteConfigServiceResponseType)type
                       config:(BSGRemoteConfiguration *)config
-                       error:(NSError *)error
-            configurationTag:(NSString *)configurationTag
-                  expiryDate:(NSDate *)expiryDate {
+                       error:(NSError *)error {
     self = [super init];
     if (self) {
         _type = type;
         _configuration = config;
         _error = error;
-        _configurationTag = configurationTag;
-        _expiryDate = expiryDate;
     }
     return self;
 }
@@ -156,13 +127,13 @@ static BOOL BSGIsNetworkUnavailableError(NSError *error) {
     return self;
 }
 
-- (void)loadRemoteConfigWithCurrentTag:(nullable NSString *)tag completion:(BSGRemoteConfigServiceCompletion)completion {
+- (void)loadRemoteConfigWithCompletion:(BSGRemoteConfigServiceCompletion)completion {
     NSURL *configUrl = self.configuration.configurationURL;
     if (!configUrl) {
         completion([BSGRemoteConfigServiceResponse responseWithError:[self noUrlError]]);
         return;
     }
-    NSURLRequest *request = [self requestWithUrl:configUrl currentTag:tag];
+    NSURLRequest *request = [self requestWithUrl:configUrl];
     if (!request) {
         completion([BSGRemoteConfigServiceResponse responseWithError:[self requestBuildingError]]);
         return;
@@ -188,15 +159,11 @@ static BOOL BSGIsNetworkUnavailableError(NSError *error) {
         if (error) {
             // The request did not complete. The error can come with an HTTP response when the connection failed
             // after the headers arrived (lost, timed out or cancelled mid-body): the body is then missing or cut
-            // short, so the response must not be used as a config, or as a 304 confirming one. Treat it like any
-            // other request that failed before the service answered; only a Retry-After is kept from the headers.
+            // short, so the response must not be used as a config. Treat it like any other request that failed
+            // before the service answered.
             BSGRemoteConfigServiceResponse *errorResponse = [BSGRemoteConfigServiceResponse responseWithError:error];
             errorResponse.networkUnavailable = BSGIsNetworkUnavailableError(error);
             errorResponse.failedWithoutResponse = YES;
-            if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
-                errorResponse.retryAfter = [strongSelf parseRetryAfter:
-                                            BSGHeaderValue(((NSHTTPURLResponse *)response).allHeaderFields, RetryAfterHeader)];
-            }
             completion(errorResponse);
             return;
         }
@@ -208,41 +175,35 @@ static BOOL BSGIsNetworkUnavailableError(NSError *error) {
             return;
         }
         NSHTTPURLResponse *httpResponse = (NSHTTPURLResponse *)response;
-        // An empty or blank ETag names no version, so it counts as missing: a 200 without one is invalid, and
-        // storing it would make the next request send an empty If-None-Match.
+        // Only a 200 carries a config. The request sends no ETag, so a 304 (from a proxy, say) confirms nothing
+        // and is a failure like any other status. A Retry-After header is ignored: every failure waits for the
+        // retry backoff.
+        if (httpResponse.statusCode != HTTPStatusCodeOK) {
+            completion([BSGRemoteConfigServiceResponse responseWithError:
+                        [strongSelf unexpectedResponseErrorWithStatusCode:httpResponse.statusCode]]);
+            return;
+        }
+        // An empty or blank ETag names no version, so it counts as missing.
         NSString *etag = [BSGHeaderValue(httpResponse.allHeaderFields, ETagHeader)
                           stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         if (etag.length == 0) {
-            etag = nil;
-        }
-        NSString *cacheControl = BSGHeaderValue(httpResponse.allHeaderFields, CacheControlHeader);
-
-        NSDate *expiryDate = [strongSelf expiryDateFromCacheControl:cacheControl];
-        if (httpResponse.statusCode == HTTPStatusCodeNotModified) {
-            // A 304 confirms the config the request named, so without an ETag it keeps that config's tag. Without a
-            // positive max-age it says nothing about the lifetime: the expiry is left nil, and the handler keeps the
-            // confirmed config's own lifetime instead of applying the long default to it.
-            if ([strongSelf parseMaxAgeFromCacheControl:cacheControl] <= 0) {
-                expiryDate = nil;
-            }
-            completion([BSGRemoteConfigServiceResponse responseWithNewExpiryDate:expiryDate
-                                                                configurationTag:etag ?: request.allHTTPHeaderFields[IfNoneMatchHeader]]);
-            return;
-        }
-        if (httpResponse.statusCode != HTTPStatusCodeOK) {
-            BSGRemoteConfigServiceResponse *errorResponse = [BSGRemoteConfigServiceResponse responseWithError:
-                                                             [strongSelf unexpectedResponseErrorWithStatusCode:httpResponse.statusCode]];
-            errorResponse.retryAfter = [strongSelf parseRetryAfter:BSGHeaderValue(httpResponse.allHeaderFields, RetryAfterHeader)];
-            completion(errorResponse);
-            return;
-        }
-        if (!etag) {
-            // Every 200 must carry an ETag. Without one the config is invalid (even on a refresh, where reusing
-            // the request's tag would label new rules with the old version), so the fetch fails and backs off.
+            // Every 200 must carry an ETag. Without one the config is invalid, so the fetch fails and backs off.
             bsg_log_debug(@"Remote config response has no ETag; ignoring it");
             completion([BSGRemoteConfigServiceResponse responseWithError:[strongSelf configNotValidError]]);
             return;
         }
+        NSTimeInterval maxAge = [BSGRemoteConfigService maxAgeFromCacheControl:
+                                 BSGHeaderValue(httpResponse.allHeaderFields, CacheControlHeader)];
+        if (maxAge < 0) {
+            // Every 200 must say how long its config lasts. A missing or invalid max-age is a server mistake, so
+            // the config is not used and the fetch backs off. (max-age=0 is valid; see -lifetimeForMaxAge:.)
+            bsg_log_debug(@"Remote config response has no valid Cache-Control max-age; ignoring it");
+            completion([BSGRemoteConfigServiceResponse responseWithError:[strongSelf configNotValidError]]);
+            return;
+        }
+        double randomFraction = (double)arc4random() / (double)UINT32_MAX;
+        NSDate *expiryDate = [NSDate dateWithTimeIntervalSinceNow:[strongSelf lifetimeForMaxAge:maxAge
+                                                                                 randomFraction:randomFraction]];
         if ([data length] == 0) {
             BSGRemoteConfiguration *emptyConfig = [BSGRemoteConfiguration configFromJson:@{}
                                                                                     eTag:etag
@@ -290,34 +251,24 @@ static BOOL BSGIsNetworkUnavailableError(NSError *error) {
                            userInfo:@{NSLocalizedDescriptionKey: @"Unexpected Remote Config response"}];
 }
 
-+ (NSTimeInterval)jitteredLifetime:(NSTimeInterval)lifetime randomFraction:(double)randomFraction {
-    double fraction = MIN(1.0, MAX(0.0, randomFraction));
-    return lifetime * (1.0 - ExpiryJitterFraction * fraction);
-}
-
-- (NSDate *)expiryDateFromCacheControl:(NSString *)cacheControl {
-    return [self expiryDateForLifetime:[self parseMaxAgeFromCacheControl:cacheControl] shortened:YES];
-}
-
-- (NSDate *)expiryDateForLifetime:(NSTimeInterval)lifetime shortened:(BOOL)shortened {
-    if (lifetime <= 0) {
-        lifetime = self.configuration.remoteConfigUpdateInterval +
-                   self.configuration.remoteConfigUpdateTolerance;
+- (NSTimeInterval)lifetimeForMaxAge:(NSTimeInterval)maxAge randomFraction:(double)randomFraction {
+    // Lengthens a very short lifetime: a successful fetch starts no cooldown, so without this every error after
+    // a config with max-age=0 (or a few seconds) expired would fetch it again.
+    NSTimeInterval padding = MAX(0, self.configuration.remoteConfigShortLifetimePadding);
+    if (maxAge <= 0) {
+        // A random extra wait, so devices that fetched together do not all fetch again at the same moment.
+        double fraction = MIN(1.0, MAX(0.0, randomFraction));
+        return padding + padding * fraction;
     }
-    // A successful fetch starts no cooldown, so a very short lifetime (a misconfigured max-age, or a tiny
-    // update interval) would make every error fetch the config again. Keep each config for a minimum time.
-    lifetime = MAX(lifetime, MAX(0, self.configuration.remoteConfigMinimumLifetime));
-    lifetime = MIN(lifetime, BSGRemoteConfigMaximumLifetime);
-    if (!shortened) {
-        return [NSDate dateWithTimeIntervalSinceNow:lifetime];
+    if (maxAge <= BSGRemoteConfigShortMaxAge) {
+        return maxAge + padding;
     }
-    double randomFraction = (double)arc4random() / (double)UINT32_MAX;
-    return [NSDate dateWithTimeIntervalSinceNow:[[self class] jitteredLifetime:lifetime randomFraction:randomFraction]];
+    return maxAge;
 }
 
-- (NSTimeInterval)parseMaxAgeFromCacheControl:(NSString *)cacheControl {
-    if (!cacheControl || cacheControl.length == 0) {
-        return 0;
++ (NSTimeInterval)maxAgeFromCacheControl:(NSString *)cacheControl {
+    if (cacheControl.length == 0) {
+        return -1;
     }
     NSArray *directives = [cacheControl componentsSeparatedByString:@","];
     NSCharacterSet *whitespace = [NSCharacterSet whitespaceCharacterSet];
@@ -337,34 +288,22 @@ static BOOL BSGIsNetworkUnavailableError(NSError *error) {
         if (maxAgeValue.length >= 2 && [maxAgeValue hasPrefix:@"\""] && [maxAgeValue hasSuffix:@"\""]) {
             maxAgeValue = [maxAgeValue substringWithRange:NSMakeRange(1, maxAgeValue.length - 2)];
         }
-        NSTimeInterval maxAge = [maxAgeValue doubleValue];
-        // A value too large to be a number (e.g. 1e999) counts as missing.
-        return isfinite(maxAge) && maxAge > 0 ? maxAge : 0;
+        // The whole value must be a number: "abc", "" or "10s" are invalid rather than 0, which is a valid max-age.
+        NSScanner *scanner = [NSScanner scannerWithString:maxAgeValue];
+        double maxAge = 0;
+        if (![scanner scanDouble:&maxAge] || !scanner.isAtEnd) {
+            return -1;
+        }
+        // A negative value, or one too large to be a number (e.g. 1e999), is invalid.
+        return isfinite(maxAge) && maxAge >= 0 ? maxAge : -1;
     }
 
-    return 0;
+    return -1;
 }
 
-// Only the delay-seconds form is supported; an HTTP-date value is ignored.
-- (NSTimeInterval)parseRetryAfter:(NSString *)retryAfter {
-    NSString *trimmed = [retryAfter stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-    if (trimmed.length == 0) {
-        return 0;
-    }
-    NSScanner *scanner = [NSScanner scannerWithString:trimmed];
-    NSInteger seconds = 0;
-    if (![scanner scanInteger:&seconds] || !scanner.isAtEnd || seconds <= 0) {
-        return 0;
-    }
-    return (NSTimeInterval)seconds;
-}
-
-- (NSURLRequest *)requestWithUrl:(NSURL *)url currentTag:(nullable NSString *)tag {
+- (NSURLRequest *)requestWithUrl:(NSURL *)url {
     NSMutableDictionary *headers = [NSMutableDictionary dictionary];
     headers[ContentTypeHeader] = @"application/json";
-    if (tag) {
-        headers[IfNoneMatchHeader] = tag;
-    }
     headers[BugsnagHTTPHeaderNameApiKey] = self.configuration.apiKey;
     headers[BugsnagHTTPHeaderNameNotifierName] = self.notifier.name;
     headers[BugsnagHTTPHeaderNameNotifierVersion] = self.notifier.version;

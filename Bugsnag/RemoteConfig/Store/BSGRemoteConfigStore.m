@@ -21,20 +21,6 @@
 @property (nonatomic, strong) BugsnagConfiguration *notifierConfiguration;
 @end
 
-static NSString *_Nullable BSGNormalizeETag(NSString *_Nullable etag) {
-    if (![etag isKindOfClass:[NSString class]]) {
-        return nil;
-    }
-    NSString *normalized = [etag stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if ([normalized hasPrefix:@"W/"]) {
-        normalized = [normalized substringFromIndex:2];
-    }
-    if (normalized.length >= 2 && [normalized hasPrefix:@"\""] && [normalized hasSuffix:@"\""]) {
-        normalized = [normalized substringWithRange:NSMakeRange(1, normalized.length - 2)];
-    }
-    return normalized;
-}
-
 // The first 16 hex digits of the SHA-256 of the given values, encoded as a JSON array so that different values
 // can never produce the same input (joining "1.0-2" and "3" with "-" would equal joining "1.0" and "2-3").
 static NSString *BSGConfigurationSourceComponent(NSArray<NSString *> *values) {
@@ -140,36 +126,6 @@ static NSString * const BSGFetchStateAttemptInProgressKey = @"attemptInProgress"
     return saved ? configuration : nil;
 }
 
-- (BSGRemoteConfigExpiryUpdateResult)updateExpiryDate:(NSDate *)expiryDate
-                                     configurationTag:(NSString *)configurationTag
-                                  cachedConfiguration:(BSGRemoteConfiguration *)cachedConfiguration
-                                        configuration:(BSGRemoteConfiguration *__autoreleasing *)revalidatedConfiguration {
-    *revalidatedConfiguration = nil;
-    // The caller passes the config whose tag the request sent (normally the in-memory one), so that is the version
-    // the 304 confirms. After a failed save the disk can hold an older version; comparing with it would reject a
-    // valid 304 and cost a second request. Work on a copy so the caller's config is only replaced once the result
-    // is known.
-    BSGRemoteConfiguration *configuration = cachedConfiguration
-        ? [BSGRemoteConfiguration configFromJson:[cachedConfiguration toJson]]
-        : [self loadConfiguration];
-    if (configuration == nil) {
-        return BSGRemoteConfigExpiryUpdateResultMissing;
-    }
-    NSString *storedTag = BSGNormalizeETag(configuration.configurationTag);
-    NSString *incomingTag = BSGNormalizeETag(configurationTag);
-    if (storedTag != nil && incomingTag != nil && ![storedTag isEqualToString:incomingTag]) {
-        return BSGRemoteConfigExpiryUpdateResultTagMismatch;
-    }
-    configuration.expiryDate = expiryDate;
-    configuration.fetchedAt = [NSDate date];
-    *revalidatedConfiguration = configuration;
-    if (![self saveConfiguration:configuration]) {
-        // The server confirmed this config, so it stays usable; only the new expiry is not persisted.
-        return BSGRemoteConfigExpiryUpdateResultWriteFailed;
-    }
-    return BSGRemoteConfigExpiryUpdateResultUpdated;
-}
-
 // Covers what the config request is scoped by: the API key and configuration URL (the project and service), the
 // app version, build and release stage the request sends, any of which the service's rules can differ for, and
 // the payload version, so an SDK that asks for a new config format never reuses one cached in the old format.
@@ -185,12 +141,6 @@ static NSString * const BSGFetchStateAttemptInProgressKey = @"attemptInProgress"
         configuration.releaseStage ?: @"",
         BSGRemoteConfigPayloadVersion,
     ]);
-}
-
-- (BOOL)hasConfigurationWithTag:(NSString *)configurationTag {
-    NSString *tag = BSGNormalizeETag(configurationTag);
-    NSString *storedTag = BSGNormalizeETag([self loadConfiguration].configurationTag);
-    return tag != nil && storedTag != nil && [storedTag isEqualToString:tag];
 }
 
 - (BSGRemoteConfiguration *)loadConfiguration {

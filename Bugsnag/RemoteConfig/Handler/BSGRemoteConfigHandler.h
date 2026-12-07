@@ -16,9 +16,9 @@
                      configuration:(BugsnagConfiguration *)configuration;
 
 /**
- * The config whose rules apply, or nil. There is no refresh timer: if no valid config is cached, or the cached one
- * is in the last part of its lifetime, this starts a fetch in the background (unless one is in progress, a retry
- * cooldown is active or the device is offline) and returns without waiting for it.
+ * The config whose rules apply, or nil. There is no refresh timer: if no valid config is cached (none was fetched,
+ * or the cached one expired), this starts a fetch in the background (unless one is in progress, a retry cooldown is
+ * active or the device is offline) and returns without waiting for it. An expired config's rules no longer apply.
  */
 - (BSGRemoteConfiguration *)currentConfiguration;
 /// Loads the cached config and retry state in the background. Starts no fetch.
@@ -28,11 +28,6 @@
 - (NSUInteger)configurationGeneration;
 - (BOOL)hasValidConfig;
 - (BOOL)isRemoteConfigEnabled;
-/**
- * Starts a background refresh if the current config is in the last part of its lifetime. For callers that
- * reuse rules built from a valid config without asking for the config again.
- */
-- (void)refreshConfigurationIfDue;
 
 /**
  * Exponential backoff delay ceiling for the given consecutive failure index (k):

@@ -422,26 +422,21 @@ BUGSNAG_EXTERN
 @property (copy, nonatomic) BugsnagEndpointConfiguration *endpoints;
 
 /**
- * Together with `remoteConfigUpdateTolerance`, sets how long a fetched remote config is used when the config
- * service's response does not say: the lifetime is `remoteConfigUpdateInterval + remoteConfigUpdateTolerance`
- * (26 hours by default). A response with a positive `Cache-Control: max-age` uses that instead; a missing,
- * zero or invalid `max-age` uses this lifetime.
+ * No longer used: a remote config's lifetime always comes from the config service's `Cache-Control: max-age`.
+ * Kept so that apps setting it still build.
  *
  * Remote config is not refreshed on a timer. It is fetched when Bugsnag sends an error and no valid config is
- * cached. If an error is sent near the end of a config's lifetime, the config is refreshed in the background
- * while its rules keep applying; otherwise it expires, and the next error is sent without rules while a new
- * config is fetched.
- *
- * Whatever the lifetime, it is limited to between 15 minutes and 7 days, then shortened on each device by up to
- * 10% so that devices do not all refresh at once (so a config is kept for at least 13.5 minutes).
+ * cached; its rules stop applying when it expires, and the next error is sent without rules while a new config is
+ * fetched. A response with a max-age of 0 is kept for 60 to 120 seconds, and one with a max-age of up to 60
+ * seconds for max-age plus 60 seconds. A response without a valid max-age is a failed fetch, and the next fetch
+ * waits for the retry backoff.
  *
  * Defaults to 24 hours.
  */
 @property (nonatomic) NSTimeInterval remoteConfigUpdateInterval;
 
 /**
- * Added to `remoteConfigUpdateInterval` to give the lifetime of a fetched remote config when the config
- * service's response has no positive `Cache-Control: max-age`.
+ * No longer used (see `remoteConfigUpdateInterval`). Kept so that apps setting it still build.
  *
  * Defaults to 2 hours.
  */

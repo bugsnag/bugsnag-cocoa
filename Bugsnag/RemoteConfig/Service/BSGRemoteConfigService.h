@@ -12,16 +12,16 @@
 #import "BugsnagDevice.h"
 #import "BugsnagApp.h"
 
-/// The longest a config is kept: its expiry is never more than this after it was fetched.
-FOUNDATION_EXPORT NSTimeInterval const BSGRemoteConfigMaximumLifetime;
-
 /// The config format version the request asks for. A cached config fetched with another version is not reused.
 FOUNDATION_EXPORT NSString * _Nonnull const BSGRemoteConfigPayloadVersion;
+
+/// The largest max-age (in seconds) that is lengthened: a config whose max-age is above 0 and at most this lasts
+/// max-age plus the short lifetime padding (see -lifetimeForMaxAge:randomFraction:).
+FOUNDATION_EXPORT NSTimeInterval const BSGRemoteConfigShortMaxAge;
 
 typedef NS_ENUM(NSUInteger, BSGRemoteConfigServiceResponseType) {
     BSGRemoteConfigServiceResponseTypeSuccess,
     BSGRemoteConfigServiceResponseTypeError,
-    BSGRemoteConfigServiceResponseTypeNotModified,
 };
 
 @interface BSGRemoteConfigServiceResponse: NSObject
@@ -29,12 +29,6 @@ typedef NS_ENUM(NSUInteger, BSGRemoteConfigServiceResponseType) {
 @property (nonatomic) BSGRemoteConfigServiceResponseType type;
 @property (nonatomic, nullable) BSGRemoteConfiguration *configuration;
 @property (nonatomic, nullable) NSError *error;
-@property (nonatomic, nullable) NSString *configurationTag;
-/// When a successful response's config expires. For a 304, nil when the response gave no positive max-age: the
-/// confirmed config then keeps its own lifetime (see -expiryDateForLifetime:shortened:).
-@property (nonatomic, nullable) NSDate *expiryDate;
-/// Server-requested minimum wait in seconds from a Retry-After header on a failed response, or 0.
-@property (nonatomic) NSTimeInterval retryAfter;
 /// The request failed because the device had no network connection, not because of the config service.
 @property (nonatomic) BOOL networkUnavailable;
 /// The request failed before the config service answered (a connection, DNS, socket or timeout error),
@@ -55,23 +49,25 @@ NS_ASSUME_NONNULL_BEGIN
                             device:(BugsnagDevice *)device
                                app:(BugsnagApp *)app;
 
-- (void)loadRemoteConfigWithCurrentTag:(nullable NSString *)tag completion:(BSGRemoteConfigServiceCompletion)completion;
+/**
+ * Requests the full config. The request never sends an ETag (If-None-Match): a config is only fetched when none
+ * is valid, so the response is always a full config (200) or a failure. A 304 is treated as a failure.
+ */
+- (void)loadRemoteConfigWithCompletion:(BSGRemoteConfigServiceCompletion)completion;
 
 /**
- * The cached lifetime for a config the server said lasts `lifetime` seconds, shortened by up to 10%:
- * lifetime * (1 - 0.1 * randomFraction), where randomFraction is in the range [0, 1].
- * Spreads refreshes across a fleet that fetched config at the same time.
+ * How long a config lasts for the max-age (in seconds) its 200 response gave, with P the configuration's
+ * remoteConfigShortLifetimePadding (60 seconds by default):
+ * - max-age 0: P + P * randomFraction (60–120 seconds), where randomFraction is in the range [0, 1].
+ * - max-age above 0 and at most BSGRemoteConfigShortMaxAge (60): max-age + P.
+ * - a longer max-age: max-age, with no upper limit.
+ * A response without a valid max-age is a failure, so it never reaches this.
  */
-+ (NSTimeInterval)jitteredLifetime:(NSTimeInterval)lifetime randomFraction:(double)randomFraction;
+- (NSTimeInterval)lifetimeForMaxAge:(NSTimeInterval)maxAge randomFraction:(double)randomFraction;
 
-/**
- * The expiry date for a config that lasts `lifetime` seconds from now. A lifetime that is not positive uses the
- * default (remoteConfigUpdateInterval + remoteConfigUpdateTolerance). The result is kept between the minimum
- * lifetime and BSGRemoteConfigMaximumLifetime, and, when `shortened`, cut by up to 10% (see +jitteredLifetime:).
- * A lifetime that was already shortened when it was first fetched is reused unshortened, so that repeated
- * revalidations do not keep cutting it.
- */
-- (NSDate *)expiryDateForLifetime:(NSTimeInterval)lifetime shortened:(BOOL)shortened;
+/// The max-age directive of a Cache-Control value, or a negative number when there is none or it is not a
+/// non-negative finite number. Names are case-insensitive and the value may be quoted.
++ (NSTimeInterval)maxAgeFromCacheControl:(nullable NSString *)cacheControl;
 
 @end
 

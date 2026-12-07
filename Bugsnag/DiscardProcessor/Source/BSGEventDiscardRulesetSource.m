@@ -47,14 +47,10 @@
     if (!ruleset) {
         return NO;
     }
-    BOOL isValid = ruleset.configurationGeneration == self.remoteConfigHandler.configurationGeneration &&
+    // A config is only fetched once it has expired (there is no refresh before expiry), and an expired config
+    // makes the ruleset invalid, so rebuilding it asks for the config, which starts the fetch.
+    return ruleset.configurationGeneration == self.remoteConfigHandler.configurationGeneration &&
         [self.remoteConfigHandler hasValidConfig];
-    if (isValid) {
-        // A valid ruleset is reused without asking for the config again, so this is where a refresh
-        // before expiry has to start. The current rules keep applying until the new config arrives.
-        [self.remoteConfigHandler refreshConfigurationIfDue];
-    }
-    return isValid;
 }
 
 - (NSArray<id<BSGEventDiscardRule>> *)discardRules {

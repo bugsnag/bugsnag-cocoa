@@ -131,7 +131,7 @@ static NSURLSession *getConfigDefaultURLSession(void) {
     [copy setRemoteConfigUpdateInterval:self.remoteConfigUpdateInterval];
     [copy setRemoteConfigUpdateTolerance:self.remoteConfigUpdateTolerance];
     [copy setRemoteConfigFirstFetchJitter:self.remoteConfigFirstFetchJitter];
-    [copy setRemoteConfigMinimumLifetime:self.remoteConfigMinimumLifetime];
+    [copy setRemoteConfigShortLifetimePadding:self.remoteConfigShortLifetimePadding];
     copy.session = self.session; // NSURLSession does not declare conformance to NSCopying
 #if BSG_HAVE_MACH_THREADS
     [copy setSendThreads:self.sendThreads];
@@ -216,7 +216,7 @@ static NSURLSession *getConfigDefaultURLSession(void) {
     _remoteConfigUpdateInterval = 86400;
     _remoteConfigUpdateTolerance = 7200;
     _remoteConfigFirstFetchJitter = 10;
-    _remoteConfigMinimumLifetime = 15 * 60;
+    _remoteConfigShortLifetimePadding = 60;
 #if BSG_HAVE_MACH_THREADS
     _sendThreads = BSGThreadSendPolicyAlways;
 #else

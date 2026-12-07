@@ -72,34 +72,24 @@ static NSString * const BSGLegacyRemoteConfigExpiryRefreshAttemptPreference = @"
 static NSTimeInterval const BSGRemoteConfigBackoffBase = 15 * 60;
 static double const BSGRemoteConfigBackoffMultiplier = 4.0;
 static NSTimeInterval const BSGRemoteConfigBackoffCap = 24 * 60 * 60;
-static NSTimeInterval const BSGRemoteConfigNetworkUnavailableRetryInterval = 5 * 60;
 // The backoff delay reaches its cap at failure index 4 (15 min * 4^4 = 64 h > 24 h), so higher counts
 // change nothing; the count stops growing here instead of increasing on every failure.
 static NSUInteger const BSGRemoteConfigMaxFetchFailureCount = 5;
-// A config is refreshed on an error during the last part of its lifetime, so new rules arrive before the
-// current ones expire: the last hour, or the last 10% of a lifetime shorter than 10 hours.
-static NSTimeInterval const BSGRemoteConfigRefreshWindow = 60 * 60;
-static double const BSGRemoteConfigRefreshWindowFraction = 0.1;
 static NSTimeInterval const BSGRemoteConfigNetworkLossGracePeriod = 0.5;
 /// How far the device clock may be corrected (e.g. by NTP) before a cached config's age is no longer trusted.
 static NSTimeInterval const BSGRemoteConfigClockSkewTolerance = 5 * 60;
 
-/// A config cannot have been fetched in the future, and its expiry is never more than the maximum lifetime after
-/// it was fetched. Either means the device clock was ahead when it was fetched and has since been set back (by the
-/// user, or by a network time update), so the config's real age is unknown. The expiry date alone would keep it,
-/// and its discard rules, for as long as the clock was ahead, past the maximum lifetime. The expiry check is
-/// defensive: it covers a cached file without a fetch time (configs cached by older SDKs are stored under another
-/// name and never read).
+/// A config cannot have been fetched in the future: one that was means the device clock was ahead when it was
+/// fetched and has since been set back (by the user, or by a network time update), so its real age is unknown and
+/// its expiry date alone would keep its discard rules for as long as the clock was ahead. This SDK always records
+/// the fetch time; a file without one is judged by its expiry alone (configs cached by older SDKs are stored under
+/// another name and never read).
 static BOOL BSGRemoteConfigWasFetchedWhileClockWasAhead(BSGRemoteConfiguration *config) {
-    if (config.fetchedAt && [config.fetchedAt timeIntervalSinceNow] > BSGRemoteConfigClockSkewTolerance) {
-        return YES;
-    }
-    return config.expiryDate &&
-        [config.expiryDate timeIntervalSinceNow] > BSGRemoteConfigMaximumLifetime + BSGRemoteConfigClockSkewTolerance;
+    return config.fetchedAt && [config.fetchedAt timeIntervalSinceNow] > BSGRemoteConfigClockSkewTolerance;
 }
 
-/// Whether a config's rules apply: it has not expired, and its age is known. One that fails is treated as expired:
-/// it is revalidated with its tag, so a 304 restores it cheaply with an expiry from the current clock.
+/// Whether a config's rules apply: it has not expired, and its age is known. One that fails is treated as expired,
+/// so the next error fetches a new config.
 static BOOL BSGRemoteConfigIsUsable(BSGRemoteConfiguration *config) {
     NSDate *expiryDate = config.expiryDate;
     return expiryDate && [expiryDate timeIntervalSinceNow] > 0 && !BSGRemoteConfigWasFetchedWhileClockWasAhead(config);
@@ -224,8 +214,8 @@ static BOOL BSGRemoteConfigIsUsable(BSGRemoteConfiguration *config) {
         [self sendRemoteConfigRequest];
         return;
     }
-    // Spread a fleet's first fetches so devices whose first errors arrive together do not all fetch at once.
-    // Errors are still delivered meanwhile; they just do not have discard rules yet.
+    // Spread a fleet's fetches so devices whose errors arrive together (or whose configs expire together) do not
+    // all fetch at once. Errors are still delivered meanwhile; they just do not have discard rules yet.
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(firstFetchDelay * NSEC_PER_SEC)),
                    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
@@ -234,8 +224,6 @@ static BOOL BSGRemoteConfigIsUsable(BSGRemoteConfiguration *config) {
 }
 
 - (void)sendRemoteConfigRequest {
-    NSString *currentTag = nil;
-    BSGRemoteConfiguration *requestConfiguration = nil;
     @synchronized (self) {
         if (self.isDeviceOffline()) {
             // The network went away during the first-fetch delay.
@@ -246,50 +234,31 @@ static BOOL BSGRemoteConfigIsUsable(BSGRemoteConfiguration *config) {
         // Persisted before the request so an attempt interrupted by process death is counted as a failure on next launch.
         self.fetchState.attemptInProgress = YES;
         [self persistFetchState];
-
-        // The config whose tag the request sends; if the in-memory one was cleared after expiry, the persisted
-        // one. A 304 confirms this config, so it goes with the request: the in-memory config can be cleared
-        // while the request is in flight (it expires and the next event clears it).
-        requestConfiguration = self.remoteConfig ?: [self.store loadConfiguration];
-        currentTag = requestConfiguration.configurationTag;
     }
-    [self loadRemoteConfigWithCurrentTag:currentTag
-                    requestConfiguration:requestConfiguration
-                allowsUnconditionalRetry:YES];
-}
-
-// A fetch made with no valid config: the first one for this app version and build, or one after the cached
-// config expired. Expiry times are spread, but the errors that trigger these fetches can come at the same moment
-// across a fleet (a backend outage, say), so they get a random delay. Retries are already spread by the backoff
-// and refreshes before expiry by the expiry jitter, so neither is delayed.
-- (BOOL)shouldDelayFetch {
-    return self.remoteConfig == nil && self.fetchState.fetchFailureCount == 0;
-}
-
-- (void)loadRemoteConfigWithCurrentTag:(NSString *)currentTag
-                  requestConfiguration:(BSGRemoteConfiguration *)requestConfiguration
-              allowsUnconditionalRetry:(BOOL)allowsUnconditionalRetry {
-    [self.service loadRemoteConfigWithCurrentTag:currentTag
-                                      completion:^(BSGRemoteConfigServiceResponse *response) {
+    // One request per attempt: whatever the outcome, no second request is sent straight away.
+    [self.service loadRemoteConfigWithCompletion:^(BSGRemoteConfigServiceResponse *response) {
         // The completion runs on the URL session's delegate queue, which the host app's own requests on the
         // shared session also use. Handling the result takes the lock and writes files, so do it elsewhere.
         dispatch_queue_t queue = self.completionQueue;
         if (!queue) {
-            [self handleResponse:response currentTag:currentTag requestConfiguration:requestConfiguration
-                allowsUnconditionalRetry:allowsUnconditionalRetry];
+            [self handleResponse:response];
             return;
         }
         dispatch_async(queue, ^{
-            [self handleResponse:response currentTag:currentTag requestConfiguration:requestConfiguration
-                allowsUnconditionalRetry:allowsUnconditionalRetry];
+            [self handleResponse:response];
         });
     }];
 }
 
-- (void)handleResponse:(BSGRemoteConfigServiceResponse *)response
-            currentTag:(NSString *)currentTag
-  requestConfiguration:(BSGRemoteConfiguration *)requestConfiguration
-allowsUnconditionalRetry:(BOOL)allowsUnconditionalRetry {
+// A fetch made with no valid config and no recent failure: the first one for this app version and build, or one
+// after the cached config expired. The errors that trigger these fetches can come at the same moment across a
+// fleet (devices whose configs expire together, or a backend outage), so they get a random delay. A fetch after a
+// failure's cooldown is already spread by the backoff, so it is not delayed.
+- (BOOL)shouldDelayFetch {
+    return self.remoteConfig == nil && self.fetchState.fetchFailureCount == 0;
+}
+
+- (void)handleResponse:(BSGRemoteConfigServiceResponse *)response {
     @synchronized (self) {
         BOOL didSucceed = NO;
         switch (response.type) {
@@ -303,112 +272,20 @@ allowsUnconditionalRetry:(BOOL)allowsUnconditionalRetry {
                 if (storedConfiguration) {
                     self.remoteConfig = storedConfiguration;
                 } else {
+                    // The new config applies for this run. A file can only hold an older config, which has expired (a
+                    // fetch is only made when no valid config is cached) or was fetched while the clock was ahead.
+                    // Remove it anyway, so a later clock change cannot make it apply again. Removing a file usually
+                    // works even when the disk is too full to write one, but not when the directory is read-only; the
+                    // old config then stays on disk, but its rules still never apply.
+                    bsg_log_warn(@"Unable to persist remote config; it will be used until the app exits");
                     self.remoteConfig = response.configuration;
-                    if ([self.store hasConfigurationWithTag:response.configuration.configurationTag]) {
-                        // The file already holds this version, so its rules are the current ones: keep it. The next
-                        // launch uses it until its own (older) expiry, then revalidates it with a 304 rather than
-                        // downloading it again.
-                        bsg_log_warn(@"Unable to persist remote config; it will be used until the app exits");
-                    } else {
-                        // The file holds an older version. Remove it, so the next launch fetches the current config
-                        // instead of applying rules the server has replaced. Removing a file usually works even when
-                        // the disk is too full to write one, but not when the directory is read-only; if removing
-                        // fails too, the older config is used next launch until it expires.
-                        bsg_log_warn(@"Unable to persist remote config; removing the outdated cached copy");
-                        [self.store clear];
-                    }
+                    [self.store clear];
                 }
                 didSucceed = YES;
                 break;
             }
             case BSGRemoteConfigServiceResponseTypeError:
                 break;
-            case BSGRemoteConfigServiceResponseTypeNotModified: {
-                if (currentTag == nil) {
-                    // A 304 is only valid for a request that sent a tag. One to a request that sent none (the
-                    // first fetch, or the retry after a mismatched 304) confirms nothing, whatever ETag it names:
-                    // after a mismatch the server has just said the cached version is out of date. It must not
-                    // extend the cached config, so count it as a failure. The retry accepts only a 200.
-                    bsg_log_debug(@"Remote config 304 for a request that sent no tag; ignoring it");
-                    break;
-                }
-                // The service fills in the request's tag when the 304 has no ETag, so this is never nil.
-                NSString *configurationTag = response.configurationTag ?: currentTag;
-                NSDate *expiryDate = response.expiryDate;
-                if (!expiryDate) {
-                    // The 304 gave no lifetime (no positive max-age), so keep the confirmed config's own: a config
-                    // the server said lasts an hour must not become a 26-hour one just because its 304 left out
-                    // Cache-Control. It was shortened when first fetched, so it is not shortened again. Without a
-                    // fetch time (a defensive case) its lifetime is unknown and the default applies.
-                    NSTimeInterval previousLifetime = requestConfiguration.fetchedAt
-                        ? [requestConfiguration.expiryDate timeIntervalSinceDate:requestConfiguration.fetchedAt] : 0;
-                    expiryDate = previousLifetime > 0
-                        ? [self.service expiryDateForLifetime:previousLifetime shortened:NO]
-                        : [self.service expiryDateForLifetime:0 shortened:YES];
-                }
-                BSGRemoteConfiguration *revalidatedConfiguration = nil;
-                BSGRemoteConfigExpiryUpdateResult result = [self.store updateExpiryDate:expiryDate
-                                                                      configurationTag:configurationTag
-                                                                   cachedConfiguration:requestConfiguration
-                                                                         configuration:&revalidatedConfiguration];
-                switch (result) {
-                    case BSGRemoteConfigExpiryUpdateResultUpdated:
-                        self.remoteConfig = revalidatedConfiguration;
-                        didSucceed = YES;
-                        break;
-                    case BSGRemoteConfigExpiryUpdateResultWriteFailed:
-                        // The server confirmed the cached config; only saving its new expiry failed.
-                        // Keep it for this process rather than discarding it and fetching it again.
-                        bsg_log_warn(@"Unable to persist revalidated remote config; it will be used until the app exits");
-                        self.remoteConfig = revalidatedConfiguration;
-                        didSucceed = YES;
-                        break;
-                    case BSGRemoteConfigExpiryUpdateResultMissing:
-                        // The 304 confirms a config that is no longer cached, so there is nothing to keep:
-                        // drop any leftovers and immediately request a full response once.
-                        bsg_log_debug(@"Unable to revalidate cached remote config: it is missing");
-                        self.remoteConfig = nil;
-                        [self.store clear];
-                        if (currentTag && allowsUnconditionalRetry) {
-                            // The retry sends no tag, so only a 200 is accepted; a 304 to it counts as a failure.
-                            [self loadRemoteConfigWithCurrentTag:nil
-                                            requestConfiguration:nil
-                                        allowsUnconditionalRetry:NO];
-                            return;
-                        }
-                        break;
-                    case BSGRemoteConfigExpiryUpdateResultTagMismatch: {
-                        // The 304 confirms a different version than the cached one and carries no rules, so
-                        // request a full response once. An unexpired cached config is kept until that response
-                        // arrives: a successful one replaces it, and if the retry fails its rules keep applying
-                        // until they expire, as after any other failed refresh. Its expiry is not extended.
-                        bsg_log_debug(@"Unable to revalidate cached remote config: its ETag does not match");
-                        // Judge the config whose tag the request sent, as the expiry update above did: it is the
-                        // in-memory one (whose rules apply) or, if memory was empty, the copy on disk. After a
-                        // failed write the copy on disk can be older (an expired expiry, or an older version), so
-                        // it decides only when neither is available. The fallbacks are defensive: a request that
-                        // reaches this point sent a tag, so it always has a config.
-                        BSGRemoteConfiguration *cachedConfiguration = requestConfiguration ?: self.remoteConfig ?: [self.store loadConfiguration];
-                        if (!BSGRemoteConfigIsUsable(cachedConfiguration)) {
-                            // An expired config's rules no longer apply (nor do those of one whose age is unknown
-                            // because it was fetched while the clock was ahead), so there is nothing to keep. Drop it so
-                            // later attempts send no out-of-date tag and cost one request rather than two.
-                            self.remoteConfig = nil;
-                            [self.store clear];
-                        }
-                        if (currentTag && allowsUnconditionalRetry) {
-                            // The retry sends no tag, so only a 200 is accepted; a 304 to it counts as a failure
-                            // and the kept config's expiry is not extended.
-                            [self loadRemoteConfigWithCurrentTag:nil
-                                            requestConfiguration:nil
-                                        allowsUnconditionalRetry:NO];
-                            return;
-                        }
-                        break;
-                    }
-                }
-                break;
-            }
         }
         if (didSucceed) {
             [self recordFetchSuccess];
@@ -416,7 +293,7 @@ allowsUnconditionalRetry:(BOOL)allowsUnconditionalRetry {
             [self recordFailureWithoutResponse:response];
             return;
         } else {
-            [self recordFetchFailureWithRetryAfter:response.retryAfter];
+            [self recordFetchFailure];
         }
         self.isLoadingRemoteConfig = NO;
     }
@@ -426,14 +303,10 @@ allowsUnconditionalRetry:(BOOL)allowsUnconditionalRetry {
 // it is not a config service failure, so no backoff is started. Must be called with the lock held; it
 // clears isLoadingRemoteConfig once the outcome is recorded.
 - (void)recordFailureWithoutResponse:(BSGRemoteConfigServiceResponse *)response {
-    if (self.isDeviceOffline()) {
-        [self recordNetworkLostForResponse:response];
-        self.isLoadingRemoteConfig = NO;
-        return;
-    }
-    if (response.networkUnavailable) {
-        // The system said there was no connection, but the device now looks online.
-        [self recordNetworkUnavailable];
+    // The system said the device has no usable connection (including when it looks online but roaming or mobile
+    // data is turned off for the app), or the device is offline now: the request never reached the service.
+    if (response.networkUnavailable || self.isDeviceOffline()) {
+        [self recordNetworkLost];
         self.isLoadingRemoteConfig = NO;
         return;
     }
@@ -448,9 +321,9 @@ allowsUnconditionalRetry:(BOOL)allowsUnconditionalRetry {
         }
         @synchronized (strongSelf) {
             if (strongSelf.isDeviceOffline()) {
-                [strongSelf recordNetworkLostForResponse:response];
+                [strongSelf recordNetworkLost];
             } else {
-                [strongSelf recordFetchFailureWithRetryAfter:response.retryAfter];
+                [strongSelf recordFetchFailure];
             }
             strongSelf.isLoadingRemoteConfig = NO;
         }
@@ -499,7 +372,7 @@ allowsUnconditionalRetry:(BOOL)allowsUnconditionalRetry {
 
     if (state.attemptInProgress) {
         // The previous process ended before the attempt's outcome was recorded (e.g. a crash during the fetch).
-        if (![self recordFetchFailureWithRetryAfter:0]) {
+        if (![self recordFetchFailure]) {
             // The file still says an attempt is in progress, so every launch would count this same attempt
             // again and start in a cooldown. Remove it; the backoff recorded above still applies to this run.
             [self.store clearFetchState];
@@ -523,7 +396,7 @@ allowsUnconditionalRetry:(BOOL)allowsUnconditionalRetry {
 - (void)clearConfigIfNotValid {
     if (![self hasValidConfig]) {
         if (self.remoteConfig && BSGRemoteConfigWasFetchedWhileClockWasAhead(self.remoteConfig)) {
-            bsg_log_debug(@"Remote config was fetched while the device clock was ahead; revalidating it");
+            bsg_log_debug(@"Remote config was fetched while the device clock was ahead; fetching it again");
         }
         self.remoteConfig = nil;
     }
@@ -535,34 +408,11 @@ allowsUnconditionalRetry:(BOOL)allowsUnconditionalRetry {
     self.didClearLocalStore = YES;
 }
 
-- (void)refreshConfigurationIfDue {
-    @synchronized (self) {
-        // Called for every event, so the cheap date check comes first; checking that remote config is
-        // enabled parses the configuration URL.
-        if (!self.isLoadingRemoteConfig && [self isRefreshDue] && [self isRemoteConfigEnabled]) {
-            [self updateRemoteConfig];
-        }
-    }
-}
-
 - (void)updateRemoteConfigIfNeeded {
-    if (!self.isLoadingRemoteConfig &&
-        (self.remoteConfig == nil || [self isRefreshDue])) {
+    // Only when no valid config is cached: a config is not refreshed before it expires.
+    if (!self.isLoadingRemoteConfig && self.remoteConfig == nil) {
         [self updateRemoteConfig];
     }
-}
-
-// The cached config is still valid but is in the last part of its lifetime, so it is refreshed in the
-// background while its rules keep applying.
-- (BOOL)isRefreshDue {
-    BSGRemoteConfiguration *config = self.remoteConfig;
-    if (!config.expiryDate || !config.fetchedAt) {
-        return NO;
-    }
-    NSTimeInterval lifetime = [config.expiryDate timeIntervalSinceDate:config.fetchedAt];
-    NSTimeInterval remaining = [config.expiryDate timeIntervalSinceNow];
-    NSTimeInterval window = MIN(BSGRemoteConfigRefreshWindow, lifetime * BSGRemoteConfigRefreshWindowFraction);
-    return lifetime > 0 && remaining > 0 && remaining <= window;
 }
 
 - (BOOL)isCooldownActive {
@@ -582,11 +432,10 @@ allowsUnconditionalRetry:(BOOL)allowsUnconditionalRetry {
     }
 }
 
-- (BOOL)recordFetchFailureWithRetryAfter:(NSTimeInterval)retryAfter {
+- (BOOL)recordFetchFailure {
     NSUInteger failureIndex = self.fetchState.fetchFailureCount;
     double randomFraction = (double)arc4random() / (double)UINT32_MAX;
     NSTimeInterval wait = [[self class] backoffWaitForFailureIndex:failureIndex randomFraction:randomFraction];
-    wait = MIN(BSGRemoteConfigBackoffCap, MAX(wait, retryAfter));
 
     self.fetchState.nextAllowedFetchAt = [NSDate dateWithTimeIntervalSinceNow:wait];
     self.fetchState.fetchFailureCount = MIN(failureIndex + 1, BSGRemoteConfigMaxFetchFailureCount);
@@ -594,29 +443,11 @@ allowsUnconditionalRetry:(BOOL)allowsUnconditionalRetry {
     return [self persistFetchState];
 }
 
-// Being offline is not a config service failure, so retry soon without advancing the backoff.
-- (void)recordNetworkUnavailable {
-    self.fetchState.nextAllowedFetchAt = [NSDate dateWithTimeIntervalSinceNow:BSGRemoteConfigNetworkUnavailableRetryInterval];
-    self.fetchState.attemptInProgress = NO;
-    if (![self persistFetchState]) {
-        // Being offline is not a failure, so do not leave an in-progress attempt for the next launch to count.
-        [self.store clearFetchState];
-    }
-}
-
-// A request that timed out may have reached the config service, which may be the reason it was slow, so it
-// waits as briefly as an offline error before the next attempt. Other requests that failed when the network
-// went away did not get that far and need no wait.
-- (void)recordNetworkLostForResponse:(BSGRemoteConfigServiceResponse *)response {
-    if ([response.error.domain isEqualToString:NSURLErrorDomain] && response.error.code == NSURLErrorTimedOut) {
-        [self recordNetworkUnavailable];
-    } else {
-        [self recordNetworkLost];
-    }
-}
-
-// The device lost its network during the request. Not a failure, and no wait is needed: while the device is
-// offline no request is sent, and the next error once it is back online fetches straight away.
+// The request failed because of the device's own connection: it had none ("no internet", roaming or mobile data
+// turned off for the app), or lost it during the request (including a request that timed out because of it). Not
+// a failure, and no wait: the service never saw the request, and the next error fetches again (while the device is
+// offline no request is sent). A timeout while the device is still online is a failure (see
+// -recordFailureWithoutResponse:).
 - (void)recordNetworkLost {
     bsg_log_debug(@"Remote config request failed after the network connection was lost; not starting backoff");
     self.fetchState.attemptInProgress = NO;
