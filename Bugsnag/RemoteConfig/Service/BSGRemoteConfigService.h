@@ -29,11 +29,10 @@ typedef NS_ENUM(NSUInteger, BSGRemoteConfigServiceResponseType) {
 @property (nonatomic) BSGRemoteConfigServiceResponseType type;
 @property (nonatomic, nullable) BSGRemoteConfiguration *configuration;
 @property (nonatomic, nullable) NSError *error;
-/// The request failed because the device had no network connection, not because of the config service.
+/// The system did not send the request because the device had no usable connection ("no internet", or roaming or
+/// mobile data turned off for the app). Not a failure. Any other error, including a connection lost or a timeout
+/// after the request was sent, is a failure.
 @property (nonatomic) BOOL networkUnavailable;
-/// The request failed before the config service answered (a connection, DNS, socket or timeout error),
-/// so the cause may be the device losing its network rather than the service.
-@property (nonatomic) BOOL failedWithoutResponse;
 
 @end
 

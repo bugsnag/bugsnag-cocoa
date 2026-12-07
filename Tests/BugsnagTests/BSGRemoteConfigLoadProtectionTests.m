@@ -115,7 +115,6 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
 @interface BSGRemoteConfigHandler (LoadProtectionTesting)
 - (void)updateRemoteConfig;
 @property (nonatomic, copy) BOOL (^isDeviceOffline)(void);
-@property (nonatomic) NSTimeInterval networkLossGracePeriod;
 @property (nonatomic) BOOL isLoadingRemoteConfig;
 @property (nonatomic, strong) dispatch_queue_t completionQueue;
 @end
@@ -1057,8 +1056,11 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
 #pragma mark - Offline
 
 - (BSGRemoteConfigServiceResponse *)failureWithoutResponse {
+    return [self failureWithoutResponseWithCode:NSURLErrorNetworkConnectionLost];
+}
+- (BSGRemoteConfigServiceResponse *)failureWithoutResponseWithCode:(NSInteger)code {
     BSGRemoteConfigServiceResponse *response = BSGResponseWithType(BSGRemoteConfigServiceResponseTypeError);
-    response.failedWithoutResponse = YES;
+    response.error = [NSError errorWithDomain:NSURLErrorDomain code:code userInfo:nil];
     return response;
 }
 - (BSGRemoteConfigServiceResponse *)successResponseWithTag:(NSString *)tag {
@@ -1116,55 +1118,55 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     [self waitFor:0.6];
     XCTAssertEqual(service.requestCount, 1);
 }
-- (void)testNetworkLostDuringRequestDoesNotStartBackoff {
-    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
-    service.response = [self failureWithoutResponse];
-    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
-    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
-    handler.networkLossGracePeriod = 0.2;
-    __block BOOL offline = NO;
-    handler.isDeviceOffline = ^{ return offline; };
+- (void)testNetworkLostDuringRequestIsAFailureAndStartsTheCooldown {
+    // The request is sent while online; the phone then loses Wi-Fi before the answer arrives.
+    for (NSNumber *code in @[@(NSURLErrorNetworkConnectionLost), @(NSURLErrorTimedOut)]) {
+        BSGHookedRemoteConfigService *service = [BSGHookedRemoteConfigService new];
+        service.response = [self failureWithoutResponseWithCode:code.integerValue];
+        BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+        BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
+        __block BOOL offline = NO;
+        handler.isDeviceOffline = ^{ return offline; };
+        // Sent while online; Wi-Fi is lost before the answer arrives.
+        service.beforeCompletion = ^(NSUInteger requestNumber) { offline = YES; };
 
-    // The request fails while the device still looks online; the system reports the lost network just after.
-    [handler currentConfiguration];
-    offline = YES;
-    [self waitFor:0.5];
+        NSDate *beforeRequest = [NSDate date];
+        XCTAssertNil([handler currentConfiguration]);
+        XCTAssertEqual(service.requestCount, 1, @"%@", code);
+        XCTAssertEqual(store.fetchState.fetchFailureCount, 1, @"%@", code);
+        XCTAssertFalse(store.fetchState.attemptInProgress, @"%@", code);
+        XCTAssertFalse(handler.isLoadingRemoteConfig, @"%@", code);
+        [self assertCooldownOfStore:store isBetween:7.5 * Minute and:15 * Minute since:beforeRequest until:[NSDate date]];
 
-    XCTAssertEqual(service.requestCount, 1);
-    XCTAssertEqual(store.fetchState.fetchFailureCount, 0);
-    XCTAssertNil(store.fetchState.nextAllowedFetchAt);
-    XCTAssertFalse(store.fetchState.attemptInProgress);
-    XCTAssertFalse(handler.isLoadingRemoteConfig);
-
-    // Back online, the next error fetches straight away.
-    offline = NO;
-    service.response = [self successResponseWithTag:@"v1"];
-    XCTAssertEqualObjects([handler currentConfiguration].configurationTag, @"v1");
-    XCTAssertEqual(service.requestCount, 2);
+        // Back online, errors during the cooldown send no request.
+        offline = NO;
+        service.response = [self successResponseWithTag:@"v1"];
+        XCTAssertNil([handler currentConfiguration]);
+        XCTAssertEqual(service.requestCount, 1, @"%@", code);
+    }
 }
-- (void)testFailureWithoutResponseWhileStillOnlineStartsBackoffAfterReCheck {
-    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
-    service.response = [self failureWithoutResponse];
-    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
-    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
-    handler.networkLossGracePeriod = 0.2;
+- (void)testFailureWithoutResponseWhileStillOnlineStartsTheCooldownStraightAway {
+    for (NSNumber *code in @[@(NSURLErrorNetworkConnectionLost), @(NSURLErrorTimedOut), @(NSURLErrorCannotFindHost),
+                             @(NSURLErrorCannotConnectToHost)]) {
+        BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
+        service.response = [self failureWithoutResponseWithCode:code.integerValue];
+        BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+        BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
 
-    NSDate *beforeRequest = [NSDate date];
-    [handler currentConfiguration];
-    // Until the re-check, the attempt is still in progress, so further errors send no request.
-    [handler currentConfiguration];
-    XCTAssertEqual(service.requestCount, 1);
-    XCTAssertEqual(store.fetchState.fetchFailureCount, 0);
-    [self waitFor:0.5];
-
-    XCTAssertEqual(store.fetchState.fetchFailureCount, 1);
-    XCTAssertFalse(store.fetchState.attemptInProgress);
-    XCTAssertFalse(handler.isLoadingRemoteConfig);
-    [self assertCooldownOfStore:store isBetween:7.5 * Minute and:15 * Minute since:beforeRequest until:[NSDate date]];
+        NSDate *beforeRequest = [NSDate date];
+        [handler currentConfiguration];
+        // Recorded as soon as the request fails: no later re-check of the network.
+        XCTAssertEqual(store.fetchState.fetchFailureCount, 1, @"%@", code);
+        XCTAssertFalse(store.fetchState.attemptInProgress, @"%@", code);
+        XCTAssertFalse(handler.isLoadingRemoteConfig, @"%@", code);
+        [self assertCooldownOfStore:store isBetween:7.5 * Minute and:15 * Minute since:beforeRequest until:[NSDate date]];
+        [handler currentConfiguration];
+        XCTAssertEqual(service.requestCount, 1, @"%@: the cooldown stops another request", code);
+    }
 }
 - (void)testOfflineErrorCodeWhileDeviceIsOfflineStartsNoCooldown {
     BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
-    BSGRemoteConfigServiceResponse *response = [self failureWithoutResponse];
+    BSGRemoteConfigServiceResponse *response = [self failureWithoutResponseWithCode:NSURLErrorNotConnectedToInternet];
     response.networkUnavailable = YES;
     service.response = response;
     BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
@@ -1177,161 +1179,31 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
 
     XCTAssertEqual(service.requestCount, 1);
     XCTAssertEqual(store.fetchState.fetchFailureCount, 0);
-    // No wait is needed: no request is sent while offline, and the first error back online fetches.
+    // The request was never sent, so no wait: no request is sent while offline, and the first error back online fetches.
     XCTAssertNil(store.fetchState.nextAllowedFetchAt);
     XCTAssertFalse(store.fetchState.attemptInProgress);
     XCTAssertFalse(handler.isLoadingRemoteConfig);
 }
-
-- (void)testTimeoutThatEndsOfflineIsNotAFailureAndNeedsNoWait {
-    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
-    BSGRemoteConfigServiceResponse *response = [self failureWithoutResponse];
-    response.error = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorTimedOut userInfo:nil];
-    service.response = response;
-    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
-    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
-    // Online for the two checks before the request, offline once it has timed out.
-    __block NSUInteger checks = 0;
-    handler.isDeviceOffline = ^{ return (BOOL)(++checks > 2); };
-
-    [handler currentConfiguration];
-    // The device lost its network, which is why the request timed out: like any lost connection, no failure is
-    // counted and no wait starts (no request is sent while offline anyway).
-    XCTAssertEqual(store.fetchState.fetchFailureCount, 0);
-    XCTAssertNil(store.fetchState.nextAllowedFetchAt);
-    XCTAssertFalse(store.fetchState.attemptInProgress);
-}
-- (void)testTimeoutWhileStillOnlineIsAFailure {
-    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
-    service.response = [self failureWithoutResponseWithCode:NSURLErrorTimedOut];
-    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
-    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
-    handler.networkLossGracePeriod = 0.05;
-
-    NSDate *beforeRequest = [NSDate date];
-    [handler currentConfiguration];
-    [self waitFor:1.0];
-    XCTAssertEqual(store.fetchState.fetchFailureCount, 1);
-    [self assertCooldownOfStore:store isBetween:7.5 * Minute and:15 * Minute since:beforeRequest until:[NSDate date]];
-    [handler currentConfiguration];
-    XCTAssertEqual(service.requestCount, 1, @"the cooldown stops another request");
-}
-#pragma mark Flaky network
-
-// A flaky network repeats "request sent, network drops, back online, error" many times. These tests run that
-// cycle several times in one process and check what each cycle costs and that no state gets stuck.
-// The network-loss re-check runs after 0.05 s and each wait is 1 s, a 20x margin so a busy CI machine that runs
-// the re-check late does not make them flaky.
-
-- (BSGRemoteConfigServiceResponse *)failureWithoutResponseWithCode:(NSInteger)code {
-    BSGRemoteConfigServiceResponse *response = [self failureWithoutResponse];
-    response.error = [NSError errorWithDomain:NSURLErrorDomain code:code userInfo:nil];
-    return response;
-}
-
-- (void)testFlakyNetworkConnectionDropsAreNeverCountedAsFailures {
+- (void)testFlakyNetworkDropsDuringRequestsBackOff {
+    // A flaky network repeats "request sent, network drops, back online, error". The first drop starts the
+    // cooldown, so the following cycles send nothing.
     BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
     service.response = [self failureWithoutResponseWithCode:NSURLErrorNetworkConnectionLost];
     BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
     BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
-    handler.networkLossGracePeriod = 0.05;
     __block BOOL offline = NO;
     handler.isDeviceOffline = ^{ return offline; };
 
-    for (NSUInteger cycle = 1; cycle <= 5; cycle++) {
-        // Back online: the next error sends a request.
-        offline = NO;
-        [handler currentConfiguration];
-        XCTAssertEqual(service.requestCount, cycle);
-
-        // The network drops while the request is in flight; the system reports it just after the failure.
-        offline = YES;
-        [self waitFor:1.0];
-        XCTAssertEqual(store.fetchState.fetchFailureCount, 0, @"cycle %lu", (unsigned long)cycle);
-        XCTAssertNil(store.fetchState.nextAllowedFetchAt, @"cycle %lu", (unsigned long)cycle);
-        XCTAssertFalse(store.fetchState.attemptInProgress, @"cycle %lu", (unsigned long)cycle);
-        XCTAssertFalse(handler.isLoadingRemoteConfig, @"cycle %lu", (unsigned long)cycle);
-
-        // Errors while offline send nothing.
-        [handler currentConfiguration];
-        [handler currentConfiguration];
-        XCTAssertEqual(service.requestCount, cycle);
-    }
-
-    // Once the network is stable, the next error fetches and applies the config.
-    offline = NO;
-    service.response = [self successResponseWithTag:@"v1"];
-    XCTAssertEqualObjects([handler currentConfiguration].configurationTag, @"v1");
-    XCTAssertEqual(service.requestCount, 6);
-    XCTAssertEqual(store.fetchState.fetchFailureCount, 0);
-}
-
-- (void)testFlakyNetworkTimeoutsThatEndOfflineAreNeverCountedAsFailures {
-    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
-    service.response = [self failureWithoutResponseWithCode:NSURLErrorTimedOut];
-    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
-    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
-    handler.networkLossGracePeriod = 0.05;
-    __block BOOL offline = NO;
-    handler.isDeviceOffline = ^{ return offline; };
-
-    for (NSUInteger cycle = 1; cycle <= 5; cycle++) {
-        offline = NO;
-        [handler currentConfiguration];
-        XCTAssertEqual(service.requestCount, cycle);
-        // The request times out because the network dropped; the system reports it just after the failure.
-        offline = YES;
-        [self waitFor:1.0];
-        XCTAssertEqual(store.fetchState.fetchFailureCount, 0, @"cycle %lu", (unsigned long)cycle);
-        XCTAssertNil(store.fetchState.nextAllowedFetchAt, @"cycle %lu", (unsigned long)cycle);
-        XCTAssertFalse(store.fetchState.attemptInProgress, @"cycle %lu", (unsigned long)cycle);
-        XCTAssertFalse(handler.isLoadingRemoteConfig, @"cycle %lu", (unsigned long)cycle);
-        // Errors while offline send nothing.
-        [handler currentConfiguration];
-        XCTAssertEqual(service.requestCount, cycle);
-    }
-}
-- (void)testFlakyNetworkThatIsBackBeforeTheReCheckBacksOff {
-    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
-    service.response = [self failureWithoutResponseWithCode:NSURLErrorNetworkConnectionLost];
-    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
-    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
-    handler.networkLossGracePeriod = 0.05;
-    __block BOOL offline = NO;
-    handler.isDeviceOffline = ^{ return offline; };
-
-    // The drop is so short that the device is online again by the re-check, so it counts as a failure.
-    NSDate *beforeRequest = [NSDate date];
-    [handler currentConfiguration];
-    [self waitFor:1.0];
-    XCTAssertEqual(store.fetchState.fetchFailureCount, 1);
-    [self assertCooldownOfStore:store isBetween:7.5 * Minute and:15 * Minute since:beforeRequest until:[NSDate date]];
-
-    // Further drops and reconnects send nothing while the backoff runs.
     for (int cycle = 0; cycle < 5; cycle++) {
-        offline = YES;
-        [handler currentConfiguration];
         offline = NO;
+        [handler currentConfiguration];
+        offline = YES;
         [handler currentConfiguration];
     }
     XCTAssertEqual(service.requestCount, 1);
     XCTAssertEqual(store.fetchState.fetchFailureCount, 1);
+    XCTAssertFalse(store.fetchState.attemptInProgress);
     XCTAssertFalse(handler.isLoadingRemoteConfig);
-}
-
-- (void)testConnectionLostThatEndsOfflineNeedsNoWait {
-    BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
-    BSGRemoteConfigServiceResponse *response = [self failureWithoutResponse];
-    response.error = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorNetworkConnectionLost userInfo:nil];
-    service.response = response;
-    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
-    BSGRemoteConfigHandler *handler = [self enabledHandlerWithService:service store:store];
-    __block NSUInteger checks = 0;
-    handler.isDeviceOffline = ^{ return (BOOL)(++checks > 2); };
-
-    [handler currentConfiguration];
-    XCTAssertEqual(store.fetchState.fetchFailureCount, 0);
-    XCTAssertNil(store.fetchState.nextAllowedFetchAt);
 }
 - (void)testFetchResultsAreHandledOnTheCompletionQueue {
     BSGRecordingRemoteConfigService *service = [BSGRecordingRemoteConfigService new];
@@ -1810,7 +1682,7 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
         session.headers = @{@"Retry-After": retryAfter};
         BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:nil];
         XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeError, @"%@", retryAfter);
-        XCTAssertFalse(response.failedWithoutResponse, @"%@", retryAfter);
+        XCTAssertFalse(response.networkUnavailable, @"%@", retryAfter);
     }
 }
 - (void)testOfflineErrorsAreReportedAsNetworkUnavailable {
@@ -1820,7 +1692,6 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
         BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:nil];
         XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeError, @"%@", code);
         XCTAssertTrue(response.networkUnavailable, @"%@", code);
-        XCTAssertTrue(response.failedWithoutResponse, @"%@", code);
     }
 }
 - (void)testTimeoutAndServerUnreachableAreFailures {
@@ -1829,9 +1700,8 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
         session.error = [NSError errorWithDomain:NSURLErrorDomain code:code.integerValue userInfo:nil];
         BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:nil];
         XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeError, @"%@", code);
+        // The request was sent, so even a connection lost because the device went offline is a failure.
         XCTAssertFalse(response.networkUnavailable, @"%@", code);
-        // The device may have lost its network, so the handler re-checks before counting it.
-        XCTAssertTrue(response.failedWithoutResponse, @"%@", code);
     }
 }
 - (void)testClientErrorIsReportedAsFailure {
@@ -1839,8 +1709,7 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     session.statusCode = 404;
     BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:nil];
     XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeError);
-    // The service answered, so this is a failure of the service, counted without re-checking the network.
-    XCTAssertFalse(response.failedWithoutResponse);
+    XCTAssertFalse(response.networkUnavailable);
 }
 - (BSGRemoteConfigServiceResponse *)responseForSession:(BSGRemoteConfigSessionMock *)session
                                                    tag:(NSString *)tag
@@ -1874,8 +1743,7 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
         BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:nil];
         XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeError, @"Cache-Control: %@", cacheControl);
         XCTAssertNil(response.configuration, @"Cache-Control: %@", cacheControl);
-        // The service answered, so the handler counts it as a failure without re-checking the network.
-        XCTAssertFalse(response.failedWithoutResponse, @"Cache-Control: %@", cacheControl);
+        XCTAssertFalse(response.networkUnavailable, @"Cache-Control: %@", cacheControl);
     }
 }
 - (void)testEmptySuccessBodyIsValidEmptyConfig {
@@ -1931,7 +1799,7 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
 }
 - (void)testErrorAfterTheHeadersIsAFailureNotAnEmptyConfig {
     // The connection drops after a 200's headers: the body is missing, so the response must not become an empty
-    // config that replaces the cached rules. It is a failure, checked for a lost network like any other.
+    // config that replaces the cached rules. It is a failure like any other lost connection.
     BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
     session.statusCode = 200;
     session.headers = @{@"ETag": @"\"v2\"", @"Cache-Control": @"max-age=604800"};
@@ -1939,7 +1807,7 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:@"\"v1\""];
     XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeError);
     XCTAssertNil(response.configuration);
-    XCTAssertTrue(response.failedWithoutResponse);
+    XCTAssertFalse(response.networkUnavailable);
 }
 - (void)testBlankETagOnSuccessIsInvalid {
     for (NSString *etag in @[@"", @"   ", @"\t"]) {
@@ -2062,7 +1930,7 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:nil];
     XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeError);
     XCTAssertNil(response.configuration);
-    XCTAssertFalse(response.failedWithoutResponse);
+    XCTAssertFalse(response.networkUnavailable);
 }
 - (void)testStatusesOtherThanOKAreFailures {
     for (NSNumber *status in @[@201, @204, @206, @301, @304, @400, @401, @403, @404, @429, @500, @502, @503, @504]) {
@@ -2085,5 +1953,128 @@ static BSGRemoteConfigServiceResponse *BSGResponseWithType(BSGRemoteConfigServic
     BSGRemoteConfigServiceResponse *response = [self responseForSession:session tag:nil];
     XCTAssertEqual(response.type, BSGRemoteConfigServiceResponseTypeError);
     XCTAssertNil(response.configuration);
+}
+
+#pragma mark - End to end (real service and handler, mocked network)
+
+/// Counts the requests a real service sends through the mocked session.
+- (BSGRemoteConfigHandler *)endToEndHandlerWithSession:(BSGRemoteConfigSessionMock *)session
+                                                 store:(BSGRemoteConfigStore *)store {
+    BSGTestRemoteConfigConfiguration *configuration =
+        [[BSGTestRemoteConfigConfiguration alloc] initWithApiKey:DUMMY_APIKEY_32CHAR_1];
+    configuration.testConfigurationURL = [NSURL URLWithString:@"https://example.com/config"];
+    configuration.appVersion = @"1.0";
+    configuration.bundleVersion = BSGTestBundleVersion;
+    configuration.remoteConfigFirstFetchJitter = 0;
+    BSGRemoteConfigService *service = [BSGRemoteConfigService serviceWithSession:(NSURLSession *)session
+                                                                   configuration:configuration
+                                                                        notifier:[BugsnagNotifier new]
+                                                                          device:[BugsnagDevice new]
+                                                                             app:[BugsnagApp new]];
+    BSGRemoteConfigHandler *handler = [BSGRemoteConfigHandler handlerWithService:service store:store configuration:configuration];
+    handler.isDeviceOffline = ^{ return NO; };
+    handler.completionQueue = nil;
+    return handler;
+}
+- (void)waitFor:(NSTimeInterval)seconds {
+    XCTestExpectation *expectation = [self expectationWithDescription:@"wait"];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [expectation fulfill]; });
+    [self waitForExpectations:@[expectation] timeout:seconds + 5];
+}
+
+- (void)testNotModifiedAfterExpiryStartsTheCooldownAndTheOldRulesNeverComeBack {
+    // v1 drops every event. It expires, and the request for its replacement gets a 304.
+    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+    BSGRemoteConfiguration *v1 = [BSGRemoteConfiguration configFromJson:@{@"discardRules": @[@{@"matchType": @"ALL"}]}
+                                                                   eTag:@"\"v1\""
+                                                             expiryDate:[NSDate dateWithTimeIntervalSinceNow:0.5]];
+    v1.fetchedAt = [NSDate date];
+    store.configuration = v1;
+    BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
+    session.statusCode = 304;
+    session.headers = @{@"ETag": @"\"v1\"", @"Cache-Control": @"max-age=3600"};
+    BSGRemoteConfigHandler *handler = [self endToEndHandlerWithSession:session store:store];
+    BSGEventDiscardProcessor *processor = [BSGEventDiscardProcessor new];
+    processor.source = [BSGEventDiscardRulesetSource sourceWithRemoteConfigHandler:handler
+                                                                discardRuleFactory:[BSGEventDiscardRuleFactory new]];
+    NSDictionary *event = @{@"exceptions": @[@{@"errorClass": @"E", @"message": @"m"}]};
+
+    // While v1 is valid its rule applies and nothing is fetched.
+    XCTAssertTrue([processor shouldDiscardEvent:event]);
+    XCTAssertNil(session.lastRequest);
+
+    [self waitFor:0.8];
+    NSDate *beforeRequest = [NSDate date];
+    // Expired: the rule no longer applies, and this error fetches. The 304 is a failure.
+    XCTAssertFalse([processor shouldDiscardEvent:event]);
+    XCTAssertNotNil(session.lastRequest);
+    XCTAssertNil([session.lastRequest valueForHTTPHeaderField:@"If-None-Match"], @"no ETag is ever sent");
+    BSGRemoteConfigFetchState *state = [store fetchState];
+    XCTAssertEqual(state.fetchFailureCount, 1);
+    XCTAssertFalse(state.attemptInProgress);
+    NSTimeInterval wait = [state.nextAllowedFetchAt timeIntervalSinceDate:beforeRequest];
+    XCTAssertGreaterThanOrEqual(wait, 7.5 * 60 - 1);
+    XCTAssertLessThanOrEqual(wait, 15 * 60 + 1);
+    XCTAssertNil(store.configuration, @"the expired v1 file is removed");
+
+    // During the cooldown: no request, no immediate retry, and v1's rule never comes back.
+    session.lastRequest = nil;
+    for (int i = 0; i < 20; i++) {
+        XCTAssertFalse([processor shouldDiscardEvent:event]);
+        XCTAssertNil([handler currentConfiguration]);
+    }
+    [self waitFor:0.3];
+    XCTAssertNil(session.lastRequest);
+    XCTAssertEqual([store fetchState].fetchFailureCount, 1);
+}
+
+- (void)testNoFailureIsRetriedStraightAway {
+    // Each failure starts the cooldown, so 20 errors in a row send exactly one request.
+    NSArray<void (^)(BSGRemoteConfigSessionMock *)> *failures = @[
+        ^(BSGRemoteConfigSessionMock *m) { m.statusCode = 304; m.headers = @{@"ETag": @"\"v1\"", @"Cache-Control": @"max-age=60"}; },
+        ^(BSGRemoteConfigSessionMock *m) { m.statusCode = 400; },
+        ^(BSGRemoteConfigSessionMock *m) { m.statusCode = 429; m.headers = @{@"Retry-After": @"1"}; },
+        ^(BSGRemoteConfigSessionMock *m) { m.statusCode = 500; },
+        ^(BSGRemoteConfigSessionMock *m) { m.statusCode = 503; m.headers = @{@"Retry-After": @"0"}; },
+        ^(BSGRemoteConfigSessionMock *m) { m.statusCode = 200; m.headers = @{@"Cache-Control": @"max-age=60"}; },
+        ^(BSGRemoteConfigSessionMock *m) { m.statusCode = 200; m.headers = @{@"ETag": @"\"v1\""}; },
+        ^(BSGRemoteConfigSessionMock *m) { m.statusCode = 200; m.headers = @{@"ETag": @"\"v1\"", @"Cache-Control": @"max-age=60"};
+                                            m.body = [@"[1]" dataUsingEncoding:NSUTF8StringEncoding]; },
+        ^(BSGRemoteConfigSessionMock *m) { m.error = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorTimedOut userInfo:nil]; },
+        ^(BSGRemoteConfigSessionMock *m) { m.error = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorNetworkConnectionLost userInfo:nil]; },
+        ^(BSGRemoteConfigSessionMock *m) { m.error = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCannotFindHost userInfo:nil]; },
+    ];
+    for (NSUInteger i = 0; i < failures.count; i++) {
+        BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
+        failures[i](session);
+        BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+        BSGRemoteConfigHandler *handler = [self endToEndHandlerWithSession:session store:store];
+
+        XCTAssertNil([handler currentConfiguration], @"failure %lu", (unsigned long)i);
+        XCTAssertNotNil(session.lastRequest, @"failure %lu", (unsigned long)i);
+        session.lastRequest = nil;
+        for (int error = 0; error < 20; error++) {
+            XCTAssertNil([handler currentConfiguration], @"failure %lu", (unsigned long)i);
+        }
+        XCTAssertNil(session.lastRequest, @"failure %lu: no second request", (unsigned long)i);
+        XCTAssertEqual([store fetchState].fetchFailureCount, 1, @"failure %lu", (unsigned long)i);
+        XCTAssertGreaterThan([store fetchState].nextAllowedFetchAt.timeIntervalSinceNow, 7 * 60, @"failure %lu", (unsigned long)i);
+    }
+}
+
+- (void)testNoInternetIsNeverRetriedWithoutANewError {
+    // Not a failure, but nothing retries it by itself: only the next error sends a request.
+    BSGRemoteConfigSessionMock *session = [BSGRemoteConfigSessionMock new];
+    session.error = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorNotConnectedToInternet userInfo:nil];
+    BSGInMemoryRemoteConfigStore *store = [BSGInMemoryRemoteConfigStore new];
+    BSGRemoteConfigHandler *handler = [self endToEndHandlerWithSession:session store:store];
+
+    XCTAssertNil([handler currentConfiguration]);
+    XCTAssertNotNil(session.lastRequest);
+    session.lastRequest = nil;
+    [self waitFor:1.0];
+    XCTAssertNil(session.lastRequest, @"no request without a new error");
+    XCTAssertEqual([store fetchState].fetchFailureCount, 0);
+    XCTAssertNil([store fetchState].nextAllowedFetchAt);
 }
 @end

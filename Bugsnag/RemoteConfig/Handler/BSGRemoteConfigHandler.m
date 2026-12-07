@@ -18,9 +18,9 @@
 #import <netinet/in.h>
 #endif
 
-// YES only when the device definitely has no network connection (e.g. airplane mode). An unknown state
-// counts as online, as for event delivery. A network that is up but cannot reach the internet (a captive
-// portal, say) counts as online, so its failures still back off.
+// YES only when the device definitely has no network connection (e.g. airplane mode), checked before a request is
+// sent. An unknown state counts as online, as for event delivery. A network that is up but cannot reach the internet
+// (a captive portal, say) counts as online, so its failures still back off.
 static BOOL BSGRemoteConfigDeviceIsOffline(void) {
 #if BSG_HAVE_REACHABILITY
     struct sockaddr_in zeroAddress = {0};
@@ -55,9 +55,6 @@ static BOOL BSGRemoteConfigDeviceIsOffline(void) {
 @property (nonatomic) BOOL didClearLocalStore;
 /// Whether the device is offline. Replaceable in tests.
 @property (nonatomic, copy) BOOL (^isDeviceOffline)(void);
-/// How long to wait before re-checking the network after a request failed with no response. The system
-/// can report a lost network a few milliseconds after the request that it broke has already failed.
-@property (nonatomic) NSTimeInterval networkLossGracePeriod;
 /// Where fetch results are handled. Nil handles them on the queue that delivered them (tests).
 @property (nonatomic, strong) dispatch_queue_t completionQueue;
 
@@ -75,7 +72,6 @@ static NSTimeInterval const BSGRemoteConfigBackoffCap = 24 * 60 * 60;
 // The backoff delay reaches its cap at failure index 4 (15 min * 4^4 = 64 h > 24 h), so higher counts
 // change nothing; the count stops growing here instead of increasing on every failure.
 static NSUInteger const BSGRemoteConfigMaxFetchFailureCount = 5;
-static NSTimeInterval const BSGRemoteConfigNetworkLossGracePeriod = 0.5;
 /// How far the device clock may be corrected (e.g. by NTP) before a cached config's age is no longer trusted.
 static NSTimeInterval const BSGRemoteConfigClockSkewTolerance = 5 * 60;
 
@@ -110,7 +106,6 @@ static BOOL BSGRemoteConfigIsUsable(BSGRemoteConfiguration *config) {
         _store = store;
         _configuration = configuration;
         _isDeviceOffline = ^{ return BSGRemoteConfigDeviceIsOffline(); };
-        _networkLossGracePeriod = BSGRemoteConfigNetworkLossGracePeriod;
         _completionQueue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
     }
     return self;
@@ -289,45 +284,15 @@ static BOOL BSGRemoteConfigIsUsable(BSGRemoteConfiguration *config) {
         }
         if (didSucceed) {
             [self recordFetchSuccess];
-        } else if (response.networkUnavailable || response.failedWithoutResponse) {
-            [self recordFailureWithoutResponse:response];
-            return;
+        } else if (response.networkUnavailable) {
+            [self recordNoConnection];
         } else {
+            // Every other failure starts the cooldown, including a request that was sent and then failed because
+            // the device lost its network (or timed out) before the answer arrived.
             [self recordFetchFailure];
         }
         self.isLoadingRemoteConfig = NO;
     }
-}
-
-// The request failed before the config service answered. If that was because the device lost its network,
-// it is not a config service failure, so no backoff is started. Must be called with the lock held; it
-// clears isLoadingRemoteConfig once the outcome is recorded.
-- (void)recordFailureWithoutResponse:(BSGRemoteConfigServiceResponse *)response {
-    // The system said the device has no usable connection (including when it looks online but roaming or mobile
-    // data is turned off for the app), or the device is offline now: the request never reached the service.
-    if (response.networkUnavailable || self.isDeviceOffline()) {
-        [self recordNetworkLost];
-        self.isLoadingRemoteConfig = NO;
-        return;
-    }
-    // The device still looks online, but the system may not have reported the lost network yet.
-    // Check once more after a short wait; the request stays in progress until then.
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(self.networkLossGracePeriod * NSEC_PER_SEC)),
-                   dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) {
-            return;
-        }
-        @synchronized (strongSelf) {
-            if (strongSelf.isDeviceOffline()) {
-                [strongSelf recordNetworkLost];
-            } else {
-                [strongSelf recordFetchFailure];
-            }
-            strongSelf.isLoadingRemoteConfig = NO;
-        }
-    });
 }
 
 - (void)loadLocalConfigIfNeeded {
@@ -395,8 +360,13 @@ static BOOL BSGRemoteConfigIsUsable(BSGRemoteConfiguration *config) {
 
 - (void)clearConfigIfNotValid {
     if (![self hasValidConfig]) {
-        if (self.remoteConfig && BSGRemoteConfigWasFetchedWhileClockWasAhead(self.remoteConfig)) {
-            bsg_log_debug(@"Remote config was fetched while the device clock was ahead; fetching it again");
+        if (self.remoteConfig) {
+            if (BSGRemoteConfigWasFetchedWhileClockWasAhead(self.remoteConfig)) {
+                bsg_log_debug(@"Remote config was fetched while the device clock was ahead; fetching it again");
+            }
+            // Remove the file too: otherwise, if the device clock is set back, a relaunch would read it as valid and
+            // apply its old rules again.
+            [self.store clear];
         }
         self.remoteConfig = nil;
     }
@@ -443,13 +413,11 @@ static BOOL BSGRemoteConfigIsUsable(BSGRemoteConfiguration *config) {
     return [self persistFetchState];
 }
 
-// The request failed because of the device's own connection: it had none ("no internet", roaming or mobile data
-// turned off for the app), or lost it during the request (including a request that timed out because of it). Not
-// a failure, and no wait: the service never saw the request, and the next error fetches again (while the device is
-// offline no request is sent). A timeout while the device is still online is a failure (see
-// -recordFailureWithoutResponse:).
-- (void)recordNetworkLost {
-    bsg_log_debug(@"Remote config request failed after the network connection was lost; not starting backoff");
+// The system refused to send the request because the device had no usable connection ("no internet", or roaming
+// or mobile data turned off for the app). The request never left the device, so it is not a failure and there is
+// no wait: the next error fetches again. A request that was sent and then lost its connection is a failure.
+- (void)recordNoConnection {
+    bsg_log_debug(@"Remote config request was not sent because there is no internet connection; not starting backoff");
     self.fetchState.attemptInProgress = NO;
     if (![self persistFetchState]) {
         // Do not leave an in-progress attempt for the next launch to count as a failure.

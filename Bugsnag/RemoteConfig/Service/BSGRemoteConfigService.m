@@ -159,11 +159,10 @@ static BOOL BSGIsNetworkUnavailableError(NSError *error) {
         if (error) {
             // The request did not complete. The error can come with an HTTP response when the connection failed
             // after the headers arrived (lost, timed out or cancelled mid-body): the body is then missing or cut
-            // short, so the response must not be used as a config. Treat it like any other request that failed
-            // before the service answered.
+            // short, so the response must not be used as a config. It is a failure unless the request was never
+            // sent because the device had no connection.
             BSGRemoteConfigServiceResponse *errorResponse = [BSGRemoteConfigServiceResponse responseWithError:error];
             errorResponse.networkUnavailable = BSGIsNetworkUnavailableError(error);
-            errorResponse.failedWithoutResponse = YES;
             completion(errorResponse);
             return;
         }
