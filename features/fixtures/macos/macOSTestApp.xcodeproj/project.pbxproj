@@ -163,6 +163,8 @@
 		01F47D21254B1B3100B184AD /* SIGFPEScenario.m in Sources */ = {isa = PBXBuildFile; fileRef = 01F47CAD254B1B3000B184AD /* SIGFPEScenario.m */; };
 		01F47D22254B1B3100B184AD /* BreadcrumbCallbackRemovalScenario.m in Sources */ = {isa = PBXBuildFile; fileRef = 01F47CAE254B1B3000B184AD /* BreadcrumbCallbackRemovalScenario.m */; };
 		01F47D23254B1B3100B184AD /* SwiftAssertionScenario.swift in Sources */ = {isa = PBXBuildFile; fileRef = 01F47CAF254B1B3000B184AD /* SwiftAssertionScenario.swift */; };
+		00FCDCE85EE4A3E7E9DD2DCF /* OnSendErrorMarkCrashHandledScenario.swift in Sources */ = {isa = PBXBuildFile; fileRef = 38F80F651DA1E98A6148F151 /* OnSendErrorMarkCrashHandledScenario.swift */; };
+		4F968C7EB50D622BC04E4ADB /* OnSendErrorMarkHandledErrorUnhandledScenario.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2C423068D00FDC79887A0E4 /* OnSendErrorMarkHandledErrorUnhandledScenario.swift */; };
 		01F47D24254B1B3100B184AD /* UserSessionOverrideScenario.swift in Sources */ = {isa = PBXBuildFile; fileRef = 01F47CB0254B1B3000B184AD /* UserSessionOverrideScenario.swift */; };
 		01F47D25254B1B3100B184AD /* AutoContextNSErrorScenario.swift in Sources */ = {isa = PBXBuildFile; fileRef = 01F47CB1254B1B3000B184AD /* AutoContextNSErrorScenario.swift */; };
 		01F47D26254B1B3100B184AD /* PrivilegedInstructionScenario.m in Sources */ = {isa = PBXBuildFile; fileRef = 01F47CB2254B1B3000B184AD /* PrivilegedInstructionScenario.m */; };
@@ -394,6 +396,8 @@
 		01F47CAD254B1B3000B184AD /* SIGFPEScenario.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = SIGFPEScenario.m; sourceTree = "<group>"; };
 		01F47CAE254B1B3000B184AD /* BreadcrumbCallbackRemovalScenario.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = BreadcrumbCallbackRemovalScenario.m; sourceTree = "<group>"; };
 		01F47CAF254B1B3000B184AD /* SwiftAssertionScenario.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SwiftAssertionScenario.swift; sourceTree = "<group>"; };
+		38F80F651DA1E98A6148F151 /* OnSendErrorMarkCrashHandledScenario.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = OnSendErrorMarkCrashHandledScenario.swift; sourceTree = "<group>"; };
+		B2C423068D00FDC79887A0E4 /* OnSendErrorMarkHandledErrorUnhandledScenario.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = OnSendErrorMarkHandledErrorUnhandledScenario.swift; sourceTree = "<group>"; };
 		01F47CB0254B1B3000B184AD /* UserSessionOverrideScenario.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = UserSessionOverrideScenario.swift; sourceTree = "<group>"; };
 		01F47CB1254B1B3000B184AD /* AutoContextNSErrorScenario.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = AutoContextNSErrorScenario.swift; sourceTree = "<group>"; };
 		01F47CB2254B1B3000B184AD /* PrivilegedInstructionScenario.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = PrivilegedInstructionScenario.m; sourceTree = "<group>"; };
@@ -639,6 +643,8 @@
 				01F47C74254B1B2E00B184AD /* StoppedSessionScenario.swift */,
 				01F47C51254B1B2D00B184AD /* StopSessionOOMScenario.m */,
 				01F47CAF254B1B3000B184AD /* SwiftAssertionScenario.swift */,
+				38F80F651DA1E98A6148F151 /* OnSendErrorMarkCrashHandledScenario.swift */,
+				B2C423068D00FDC79887A0E4 /* OnSendErrorMarkHandledErrorUnhandledScenario.swift */,
 				01F47C57254B1B2E00B184AD /* SwiftCrashScenario.swift */,
 				017DCFA128744035000ECB22 /* TelemetryUsageDisabledScenario.swift */,
 				011B7A4B26CD52080071C3EB /* ThermalStateBreadcrumbScenario.swift */,
@@ -826,6 +832,8 @@
 				01F47CF5254B1B3100B184AD /* StoppedSessionScenario.swift in Sources */,
 				010BAB772833D34A0003FF36 /* DiscardClassesHandledExceptionRegexScenario.swift in Sources */,
 				01F47D23254B1B3100B184AD /* SwiftAssertionScenario.swift in Sources */,
+				00FCDCE85EE4A3E7E9DD2DCF /* OnSendErrorMarkCrashHandledScenario.swift in Sources */,
+				4F968C7EB50D622BC04E4ADB /* OnSendErrorMarkHandledErrorUnhandledScenario.swift in Sources */,
 				010BAB642833D34A0003FF36 /* EnabledReleaseStageAutoSessionScenario.swift in Sources */,
 				01F47D1C254B1B3100B184AD /* SessionCallbackRemovalScenario.m in Sources */,
 				01CDC15B28E58DAA00DE7125 /* AttemptDeliveryOnCrashScenario.swift in Sources */,

@@ -492,6 +492,10 @@ BUGSNAG_EXTERN
  *  Add a callback to be invoked before a report is sent to Bugsnag, to
  *  change the report contents as needed
  *
+ *  OnSendError callbacks also run for events from an earlier launch, such as crashes and
+ *  Out Of Memory terminations. Setting `event.unhandled` here updates the session counts
+ *  sent with that event only; see `BugsnagEvent.unhandled`.
+ *
  *  @param block A block which returns YES if the report should be sent
  *
  *  @returns An opaque reference to the callback which can be passed to `removeOnSendError:`
