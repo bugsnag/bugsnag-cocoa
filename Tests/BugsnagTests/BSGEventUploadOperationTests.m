@@ -161,6 +161,36 @@
     XCTAssertEqualObjects(self.sentSessionEvents[@"unhandled"], @0);
 }
 
+- (void)testOnSendErrorMovesOnlyThisEventsCountInBusySession {
+    // The session already counts other events; only this event moves from unhandled to handled.
+    [self.configuration addOnSendErrorBlock:^BOOL(BugsnagEvent *event) {
+        event.unhandled = NO;
+        return YES;
+    }];
+
+    [self sendEvent:[self eventWithUnhandled:YES handledCount:3 unhandledCount:2]];
+
+    XCTAssertEqualObjects(self.sentPayload[@"unhandled"], @NO);
+    XCTAssertEqualObjects(self.sentSessionEvents[@"handled"], @4);
+    XCTAssertEqualObjects(self.sentSessionEvents[@"unhandled"], @1);
+}
+
+- (void)testOnSendErrorMarkingEventHandledWithoutSessionUpdatesOverride {
+    // Events sent while no session is running (autoTrackSessions off, or paused) have no session counts to move.
+    [self.configuration addOnSendErrorBlock:^BOOL(BugsnagEvent *event) {
+        event.unhandled = NO;
+        return YES;
+    }];
+
+    BugsnagEvent *event = [self eventWithUnhandled:YES handledCount:0 unhandledCount:1];
+    event.session = nil;
+    [self sendEvent:event];
+
+    XCTAssertEqualObjects(self.sentPayload[@"unhandled"], @NO);
+    XCTAssertEqualObjects(self.sentPayload[@"severityReason"][@"unhandledOverridden"], @YES);
+    XCTAssertNil(self.sentPayload[@"session"]);
+}
+
 - (void)testOnSendErrorRestoringOriginalValueClearsOverride {
     // A crash that onCrashHandler marked handled, which OnSendError then marks unhandled again.
     [self.configuration addOnSendErrorBlock:^BOOL(BugsnagEvent *event) {

@@ -38,6 +38,9 @@ typedef NS_ENUM(NSUInteger, BSGEventUploadOperationState) {
 /// Moves one event between the session's handled and unhandled counts after an OnSendError block changes
 /// `event.unhandled`, as `-[BugsnagClient notifyInternal:block:]` and `-[BugsnagEvent initWithKSCrashReport:]` count the
 /// event under its final value.
+///
+/// A session copy always counts the event itself, so the source count is only zero in a malformed payload; the counts are
+/// then left as they are rather than made up.
 static void BSGMoveSessionEventCount(BugsnagSession *_Nullable session, BOOL fromUnhandled) {
     if (!session) {
         return;
