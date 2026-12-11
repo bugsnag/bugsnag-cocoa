@@ -15,11 +15,30 @@
                              store:(BSGRemoteConfigStore *)store
                      configuration:(BugsnagConfiguration *)configuration;
 
+/**
+ * The config whose rules apply, or nil. There is no refresh timer: if no valid config is cached (none was fetched,
+ * or the cached one expired), this starts a fetch in the background (unless one is in progress, a retry cooldown is
+ * active or the device is offline) and returns without waiting for it. An expired config's rules no longer apply.
+ */
 - (BSGRemoteConfiguration *)currentConfiguration;
+/// Loads the cached config and retry state in the background. Starts no fetch.
 - (void)initialize;
-- (void)start;
-- (NSDate *)lastConfigUpdateTime;
+/// Changes every time the current config is replaced or cleared. Rules built from the config can be reused while
+/// it is unchanged.
+- (NSUInteger)configurationGeneration;
 - (BOOL)hasValidConfig;
 - (BOOL)isRemoteConfigEnabled;
+
+/**
+ * Exponential backoff delay ceiling for the given consecutive failure index (k):
+ * min(24h, 15min * 4^k)
+ */
++ (NSTimeInterval)backoffDelayForFailureIndex:(NSUInteger)failureIndex;
+
+/**
+ * Equal Jitter wait for the given failure index: (delay / 2) + (delay / 2) * randomFraction,
+ * where randomFraction is in the range [0, 1].
+ */
++ (NSTimeInterval)backoffWaitForFailureIndex:(NSUInteger)failureIndex randomFraction:(double)randomFraction;
 
 @end

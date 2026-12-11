@@ -127,7 +127,9 @@
     XCTAssertNil([request valueForHTTPHeaderField:@"Bugsnag-Stacktrace-Types"]);
     XCTAssertNotNil([request valueForHTTPHeaderField:@"Bugsnag-Integrity"]);
     XCTAssertNotNil([request valueForHTTPHeaderField:@"Bugsnag-Sent-At"]);
-    
+    // The SDK's own request, so BugsnagNetworkRequestPlugin does not report it as the app's.
+    XCTAssertEqualObjects([NSURLProtocol propertyForKey:@"com.bugsnag.internal-request" inRequest:request], @YES);
+
     NSDictionary *payload = [NSJSONSerialization JSONObjectWithData:(NSData * _Nonnull)request.HTTPBody options:0 error:NULL];
     XCTAssertEqualObjects(payload[@"events"], @[[event toJsonWithRedactedKeys:nil]]);
     XCTAssertEqualObjects(payload[@"notifier"], [notifier toDict]);

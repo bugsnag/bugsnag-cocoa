@@ -719,6 +719,107 @@ static NSString *const HUB_APIKEY_32CHAR =
                           @"https://sessions.bugsnag.com");
 }
 
+// MARK: Remote config endpoint with custom (On-Premise) notify and sessions endpoints
+
+static NSString *const HostedConfigurationURL = @"https://config.bugsnag.com/error-config";
+
+- (void)testRemoteConfigUsesTheHostedServiceWithDefaultEndpoints {
+    BugsnagConfiguration *config = [[BugsnagConfiguration alloc] initWithApiKey:DUMMY_APIKEY_32CHAR_1];
+    XCTAssertEqualObjects(config.configurationURL.absoluteString, HostedConfigurationURL);
+    // Hub keys use other notify and sessions hosts, which are not custom, so remote config is unchanged.
+    XCTAssertEqualObjects([[BugsnagConfiguration alloc] initWithApiKey:HUB_APIKEY_32CHAR].configurationURL.absoluteString,
+                          HostedConfigurationURL);
+}
+
+- (void)testRemoteConfigIsOffWhenCustomEndpointsLeaveTheConfigurationEndpointAtItsDefault {
+    // On-Premise apps that change notify and sessions on the default endpoints must not send their API key and
+    // device details to the hosted config service.
+    BugsnagConfiguration *config = [[BugsnagConfiguration alloc] initWithApiKey:DUMMY_APIKEY_32CHAR_1];
+    config.endpoints.notify = @"https://notify.example.com";
+    config.endpoints.sessions = @"https://sessions.example.com";
+    XCTAssertEqualObjects(config.endpoints.configuration, HostedConfigurationURL, @"the endpoint itself is unchanged");
+    XCTAssertNil(config.configurationURL);
+
+    // Events going to the app's own server is what counts, whatever the sessions endpoint is.
+    config = [[BugsnagConfiguration alloc] initWithApiKey:DUMMY_APIKEY_32CHAR_1];
+    config.endpoints.notify = @"https://notify.example.com";
+    XCTAssertNil(config.configurationURL);
+
+    // The same endpoints assigned as a new object, and kept when the configuration is copied (as Bugsnag.start does)
+    // or its API key changes.
+    config = [[BugsnagConfiguration alloc] initWithApiKey:DUMMY_APIKEY_32CHAR_1];
+    BugsnagEndpointConfiguration *endpoints = [[BugsnagEndpointConfiguration alloc] init];
+    endpoints.notify = @"https://notify.example.com";
+    endpoints.sessions = @"https://sessions.example.com";
+    config.endpoints = endpoints;
+    XCTAssertNil(config.configurationURL);
+    XCTAssertNil(((BugsnagConfiguration *)[config copy]).configurationURL);
+    config.endpoints = config.endpoints;
+    XCTAssertNil(config.configurationURL, @"assigning the endpoints to themselves does not mark the default as set");
+    [config setApiKey:DUMMY_APIKEY_32CHAR_2];
+    XCTAssertNil(config.configurationURL);
+
+    // -initWithNotify:sessions: has no configuration endpoint at all, as before.
+    config.endpoints = [[BugsnagEndpointConfiguration alloc] initWithNotify:@"https://notify.example.com"
+                                                                   sessions:@"https://sessions.example.com"];
+    XCTAssertNil(config.configurationURL);
+}
+
+- (void)testRemoteConfigStaysOnForHostedNotifyEndpointsWrittenDifferently {
+    // Apps whose events go to the hosted service are not On-Premise, however they write its URL, and blanking the
+    // sessions endpoint (to stop sending sessions) does not make them so.
+    NSArray<NSString *> *hostedNotifyURLs = @[
+        @"https://notify.bugsnag.com/",
+        @"https://Notify.Bugsnag.COM",
+        @"http://notify.bugsnag.com",
+        @"https://notify.bugsnag.com/some/path",
+        @"https://notify.bugsnag.smartbear.com/",
+    ];
+    for (NSString *notify in hostedNotifyURLs) {
+        BugsnagConfiguration *config = [[BugsnagConfiguration alloc] initWithApiKey:DUMMY_APIKEY_32CHAR_1];
+        config.endpoints.notify = notify;
+        XCTAssertEqualObjects(config.configurationURL.absoluteString, HostedConfigurationURL, @"notify: %@", notify);
+    }
+
+    BugsnagConfiguration *config = [[BugsnagConfiguration alloc] initWithApiKey:DUMMY_APIKEY_32CHAR_1];
+    config.endpoints.sessions = @"";
+    XCTAssertEqualObjects(config.configurationURL.absoluteString, HostedConfigurationURL, @"sessions blanked");
+    config.endpoints.sessions = @"https://sessions.example.com";
+    XCTAssertEqualObjects(config.configurationURL.absoluteString, HostedConfigurationURL, @"only sessions custom");
+
+    // A host that merely contains the hosted one is not hosted.
+    config.endpoints.notify = @"https://notify.bugsnag.com.example.com";
+    XCTAssertNil(config.configurationURL);
+    // Nor is a notify endpoint that is not a URL.
+    config.endpoints.notify = @"";
+    XCTAssertNil(config.configurationURL);
+}
+
+- (void)testRemoteConfigUsesAConfigurationEndpointTheAppSetWithCustomEndpoints {
+    // Set on the default endpoints, even to the hosted service.
+    BugsnagConfiguration *config = [[BugsnagConfiguration alloc] initWithApiKey:DUMMY_APIKEY_32CHAR_1];
+    config.endpoints.notify = @"https://notify.example.com";
+    config.endpoints.sessions = @"https://sessions.example.com";
+    config.endpoints.configuration = HostedConfigurationURL;
+    XCTAssertEqualObjects(config.configurationURL.absoluteString, HostedConfigurationURL);
+    XCTAssertEqualObjects(((BugsnagConfiguration *)[config copy]).configurationURL.absoluteString, HostedConfigurationURL,
+                          @"a copy keeps it");
+
+    // Set to the app's own config service.
+    config.endpoints.configuration = @"https://config.example.com/error-config";
+    XCTAssertEqualObjects(config.configurationURL.absoluteString, @"https://config.example.com/error-config");
+
+    // Passed to the initializer.
+    config.endpoints = [[BugsnagEndpointConfiguration alloc] initWithNotify:@"https://notify.example.com"
+                                                                   sessions:@"https://sessions.example.com"
+                                                              configuration:HostedConfigurationURL];
+    XCTAssertEqualObjects(config.configurationURL.absoluteString, HostedConfigurationURL);
+
+    // Set to nil: remote config is off.
+    config.endpoints.configuration = nil;
+    XCTAssertNil(config.configurationURL);
+}
+
 - (void)testCustomEndpointsAreNotOverwrittenWhenApiKeyChanges {
     BugsnagConfiguration *config =
         [[BugsnagConfiguration alloc] initWithApiKey:DUMMY_APIKEY_32CHAR_1];

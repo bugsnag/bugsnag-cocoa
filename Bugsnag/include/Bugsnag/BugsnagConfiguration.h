@@ -422,13 +422,22 @@ BUGSNAG_EXTERN
 @property (copy, nonatomic) BugsnagEndpointConfiguration *endpoints;
 
 /**
- * The interval between automatic remote config updates.
+ * No longer used: a remote config's lifetime always comes from the config service's `Cache-Control: max-age`.
+ * Kept so that apps setting it still build.
+ *
+ * Remote config is not refreshed on a timer. It is fetched when Bugsnag sends an error and no valid config is
+ * cached; its rules stop applying when it expires, and the next error is sent without rules while a new config is
+ * fetched. A response with a max-age of 0 is kept for 60 to 120 seconds, and one with a max-age of up to 60
+ * seconds for max-age plus 60 seconds. A response without a valid max-age is a failed fetch, and the next fetch
+ * waits for the retry backoff.
+ *
  * Defaults to 24 hours.
  */
 @property (nonatomic) NSTimeInterval remoteConfigUpdateInterval;
 
 /**
- * The tolerance for remote config update timer.
+ * No longer used (see `remoteConfigUpdateInterval`). Kept so that apps setting it still build.
+ *
  * Defaults to 2 hours.
  */
 @property (nonatomic) NSTimeInterval remoteConfigUpdateTolerance;

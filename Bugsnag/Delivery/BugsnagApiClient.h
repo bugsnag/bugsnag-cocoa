@@ -17,6 +17,12 @@ static BugsnagHTTPHeaderName const BugsnagHTTPHeaderNameStacktraceTypes    = @"B
 static BugsnagHTTPHeaderName const BugsnagHTTPHeaderNameNotifierName       = @"Bugsnag-Notifier-Name";
 static BugsnagHTTPHeaderName const BugsnagHTTPHeaderNameNotifierVersion    = @"Bugsnag-Notifier-Version";
 
+/// An NSURLProtocol property set on the SDK's own requests (event and session delivery, internal error reports and
+/// the remote config fetch), so BugsnagNetworkRequestPlugin, which traces every NSURLSession request in the app, does
+/// not report them as the app's. It stays in the process and is never sent. BSGURLSessionTracingDelegate.m in
+/// BugsnagNetworkRequestPlugin checks the same key, so it must not change.
+FOUNDATION_EXPORT NSString * const BSGInternalRequestPropertyKey;
+
 typedef NS_ENUM(NSInteger, BSGDeliveryStatus) {
     /// The payload was delivered successfully and can be deleted.
     BSGDeliveryStatusDelivered,
