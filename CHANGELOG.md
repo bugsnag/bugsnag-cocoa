@@ -7,7 +7,23 @@ Changelog
 
 * Reduced Remote Config load on the config service with retry backoff, spread-out fetches and background refresh,
   and made cached configs stay correct when saving them fails or the device clock changes.
-  [#1996](https://github.com/bugsnag/bugsnag-cocoa/pull/1996)
+  [#2000](https://github.com/bugsnag/bugsnag-cocoa/pull/2000)
+
+## 7.1.0 (2026-11-27)
+
+### Enhancements
+
+* Feature flags for Out Of Memory and thermal kill events are now saved in one binary file instead of one JSON file per flag, making flag changes and `Bugsnag.start()` much faster; flags from earlier versions are migrated automatically.
+  [#1974](https://github.com/bugsnag/bugsnag-cocoa/pull/1974)
+
+### Bug Fixes
+
+* Fixed Out Of Memory and thermal kill events not being detected after the device was locked.
+  [#1982](https://github.com/bugsnag/bugsnag-cocoa/pull/1982)
+
+* Fixed feature flags being duplicated or reordered when added again, and invalid crash reports caused by flags that
+  cannot be converted to JSON.
+  [#1983](https://github.com/bugsnag/bugsnag-cocoa/pull/1983)
 
 ## 7.0.0 (2026-11-06)
 
