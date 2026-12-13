@@ -11,7 +11,8 @@
 
 @interface BSGEventDiscardRuleset : NSObject
 
-@property (nonatomic, strong) NSDate *createdAt;
+/// The remote config handler's configurationGeneration when these rules were built.
+@property (nonatomic) NSUInteger configurationGeneration;
 @property (nonatomic, strong) NSArray<id<BSGEventDiscardRule>> *rules;
 
 @end

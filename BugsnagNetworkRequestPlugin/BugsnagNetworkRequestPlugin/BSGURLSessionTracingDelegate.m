@@ -12,6 +12,11 @@
 
 @implementation BSGURLSessionTracingDelegate
 
+// Set by the Bugsnag SDK on its own requests (event and session delivery, internal error reports and the remote
+// config fetch), which must not be reported as the app's. Must match BSGInternalRequestPropertyKey in Bugsnag's
+// BugsnagApiClient.m.
+static NSString * const BSGInternalRequestPropertyKey = @"com.bugsnag.internal-request";
+
 static BugsnagClient *g_client;
 static BugsnagNetworkRequestFailuresConfiguration *g_config;
 static BOOL g_breadcrumbsEnabled;
@@ -42,6 +47,11 @@ static BOOL g_breadcrumbsEnabled;
 
 - (void)URLSession:(__unused NSURLSession *)session task:(NSURLSessionTask *)task didFinishCollectingMetrics:(NSURLSessionTaskMetrics *)metrics
 API_AVAILABLE(macosx(10.12), ios(10.0), watchos(3.0), tvos(10.0)) {
+    NSURLRequest *request = task.originalRequest;
+    if (request && [NSURLProtocol propertyForKey:BSGInternalRequestPropertyKey inRequest:request]) {
+        // The SDK's own request: no breadcrumb, no HTTPError and no response callbacks.
+        return;
+    }
     if (g_config == nil || metrics == nil) {
         if (g_breadcrumbsEnabled == YES) {
             [g_client leaveNetworkRequestBreadcrumbForTask:task metrics:metrics];

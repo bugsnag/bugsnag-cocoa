@@ -1,6 +1,14 @@
 Changelog
 =========
 
+## TBD
+
+### Enhancements
+
+* Reduced Remote Config load on the config service with retry backoff, spread-out fetches and background refresh,
+  and made cached configs stay correct when saving them fails or the device clock changes.
+  [#2000](https://github.com/bugsnag/bugsnag-cocoa/pull/2000)
+
 ## 7.1.0 (2026-11-27)
 
 ### Enhancements

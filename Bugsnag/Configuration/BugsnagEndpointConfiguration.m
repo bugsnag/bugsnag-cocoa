@@ -7,6 +7,7 @@
 //
 
 #import "BugsnagEndpointConfiguration.h"
+#import "BugsnagConfiguration+Private.h"
 
 static NSString *const BSGBugsnagNotifyURL   = @"https://notify.bugsnag.com";
 static NSString *const BSGBugsnagSessionURL  = @"https://sessions.bugsnag.com";
@@ -18,9 +19,13 @@ static NSString *const BSGHubPrefix      = @"00000";
 @implementation BugsnagEndpointConfiguration
 
 - (instancetype)init {
-    return [self initWithNotify:BSGBugsnagNotifyURL
-                       sessions:BSGBugsnagSessionURL
-                  configuration:BSGBugsnagConfigurationURL];
+    if ((self = [self initWithNotify:BSGBugsnagNotifyURL
+                            sessions:BSGBugsnagSessionURL
+                       configuration:BSGBugsnagConfigurationURL])) {
+        // The default, not chosen by the app.
+        _configurationIsExplicit = NO;
+    }
+    return self;
 }
 
 - (instancetype)initWithNotify:(NSString *)notify sessions:(NSString *)sessions {
@@ -36,8 +41,14 @@ static NSString *const BSGHubPrefix      = @"00000";
         _notify = notify;
         _sessions = sessions;
         _configuration = configuration;
+        _configurationIsExplicit = configuration != nil;
     }
     return self;
+}
+
+- (void)setConfiguration:(NSString *)configuration {
+    _configuration = [configuration copy];
+    self.configurationIsExplicit = YES;
 }
 
 + (instancetype)defaultForApiKey:(NSString *)apiKey {
@@ -47,6 +58,17 @@ static NSString *const BSGHubPrefix      = @"00000";
         endpoints.sessions = BSGHubSessionURL;
     }
     return endpoints;
+}
+
+- (BOOL)notifiesHostedService {
+    static NSSet<NSString *> *hostedNotifyHosts;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        // The hosts of BSGBugsnagNotifyURL and BSGHubNotifyURL.
+        hostedNotifyHosts = [NSSet setWithObjects:@"notify.bugsnag.com", @"notify.bugsnag.smartbear.com", nil];
+    });
+    NSString *host = [NSURL URLWithString:self.notify ?: @""].host.lowercaseString;
+    return host != nil && [hostedNotifyHosts containsObject:host];
 }
 
 - (BOOL)isCustom {
