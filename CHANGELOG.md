@@ -1,7 +1,7 @@
 Changelog
 =========
 
-## TBD
+## 7.2.0 (2026-12-13)
 
 ### Enhancements
 
