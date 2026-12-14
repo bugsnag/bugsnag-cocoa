@@ -690,7 +690,7 @@ static void BSGStartPausedReader(dispatch_group_t group, dispatch_semaphore_t en
 }
 
 // BSGAtomicFeatureFlagStoreRetiredItemCount is debug-only, so release builds skip just these checks.
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 #define AssertRetiredItemCount(expected, ...) \
     XCTAssertEqual(BSGAtomicFeatureFlagStoreRetiredItemCount(), (size_t)(expected), ##__VA_ARGS__)
 #define AssertSomeItemsAreRetired(...) XCTAssertGreaterThan(BSGAtomicFeatureFlagStoreRetiredItemCount(), 0, ##__VA_ARGS__)
@@ -709,7 +709,7 @@ static void BSGFinishReader(dispatch_semaphore_t entered, dispatch_semaphore_t p
     }
 }
 
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 - (void)testTwoConcurrentReadersKeepTheirItemsAndWritersDoNotWait {
     BSGAtomicFeatureFlagStore *store = [BSGAtomicFeatureFlagStore store];
     [store addFeatureFlag:@"first" withVariant:@"1"];

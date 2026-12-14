@@ -36,17 +36,21 @@
 
 - (BSGEventDiscardRuleset *)currentRuleset {
     BSGEventDiscardRuleset *ruleset = [BSGEventDiscardRuleset new];
-    ruleset.createdAt = [NSDate date];
+    // Read before the rules are built: if the config changes meanwhile, the ruleset carries the older generation
+    // and is rebuilt on the next event, rather than carrying the newer one with the older rules.
+    ruleset.configurationGeneration = self.remoteConfigHandler.configurationGeneration;
     ruleset.rules = [self discardRules];
     return ruleset;
 }
 
 - (BOOL)isRulesetValid:(BSGEventDiscardRuleset *)ruleset {
-    NSDate *lastUpdate = self.remoteConfigHandler.lastConfigUpdateTime;
-    if (!ruleset || !ruleset.createdAt || !lastUpdate) {
+    if (!ruleset) {
         return NO;
     }
-    return [ruleset.createdAt timeIntervalSinceDate:lastUpdate] > 0 && [self.remoteConfigHandler hasValidConfig];
+    // A config is only fetched once it has expired (there is no refresh before expiry), and an expired config
+    // makes the ruleset invalid, so rebuilding it asks for the config, which starts the fetch.
+    return ruleset.configurationGeneration == self.remoteConfigHandler.configurationGeneration &&
+        [self.remoteConfigHandler hasValidConfig];
 }
 
 - (NSArray<id<BSGEventDiscardRule>> *)discardRules {

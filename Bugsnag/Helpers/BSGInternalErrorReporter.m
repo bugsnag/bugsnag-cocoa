@@ -261,7 +261,9 @@ static void (^ startupBlock_)(BSGInternalErrorReporter *);
     request.allHTTPHeaderFields = headers;
     request.HTTPBody = data;
     request.HTTPMethod = @"POST";
-    
+    // The SDK's own request: BugsnagNetworkRequestPlugin must not report it as the app's.
+    [NSURLProtocol setProperty:@YES forKey:BSGInternalRequestPropertyKey inRequest:request];
+
     return request;
 }
 

@@ -156,7 +156,7 @@ static int WaitForOpenDescriptorCount(NSString *path, int expected, NSTimeInterv
     XCTAssertEqual(WaitForOpenDescriptorCount(path, 1, 10), 1, @"%@", DescribeOpenDescriptorsForPath(path));
 }
 
-#if defined(DEBUG) && DEBUG
+#if BSG_TEST_HOOKS
 // BSGSetFileProtectionFunctions is debug-only, so these tests and their helpers are too.
 
 /// Marks each descriptor for `path` with O_NONBLOCK so it can be told apart from later opens, which get their own
@@ -381,7 +381,7 @@ static void InitRunContextWithSimulatedProtection(NSString *path, NSString *prot
 #endif
 }
 
-#endif // DEBUG
+#endif // BSG_TEST_HOOKS
 
 #pragma mark Real protection classes
 

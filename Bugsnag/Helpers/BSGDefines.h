@@ -31,11 +31,20 @@
 // Capabilities dependent upon previously defined capabilities
 #define BSG_HAVE_APP_HANG_DETECTION           (BSG_HAVE_MACH_THREADS)
 
+// Declarations and definitions used only by unit tests, in debug builds. #ifdef, not #if: BSG_KSLogger.h redefines
+// DEBUG to a name that cannot be used in #if, so a check after it would fail to compile (or be false without -Wundef).
+// Any definition of DEBUG turns the hooks on, even DEBUG=0; no build configuration here sets that.
+#ifdef DEBUG
+#define BSG_TEST_HOOKS 1
+#else
+#define BSG_TEST_HOOKS 0
+#endif
+
 #ifdef __OBJC__
 
-// Constructs a key path, with a compile-time check in DEBUG builds.
+// Constructs a key path, with a compile-time check in DEBUG builds. #ifdef for the same reason as BSG_TEST_HOOKS.
 // https://pspdfkit.com/blog/2017/even-swiftier-objective-c/#checked-keypaths
-#if defined(DEBUG) && DEBUG
+#ifdef DEBUG
 #define BSG_KEYPATH(object, property) ((void)(NO && ((void)object.property, NO)), @ #property)
 #else
 #define BSG_KEYPATH(object, property) @ #property

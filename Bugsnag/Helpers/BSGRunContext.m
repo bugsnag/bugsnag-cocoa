@@ -5,13 +5,6 @@
 //  Copyright © 2022 Bugsnag Inc. All rights reserved.
 //
 
-// DEBUG is checked here, before BSG_KSLogger.h (imported below) redefines it
-#if defined(DEBUG) && DEBUG
-#define BSG_RUN_CONTEXT_TEST_HOOKS 1
-#else
-#define BSG_RUN_CONTEXT_TEST_HOOKS 0
-#endif
-
 #import "BSGRunContext.h"
 
 #import "BSGAppKit.h"
@@ -52,7 +45,7 @@ static UIApplication * GetUIApplication(void);
 #endif
 static void InstallTimer(void);
 
-#if BSG_RUN_CONTEXT_TEST_HOOKS
+#if BSG_TEST_HOOKS
 // For unit tests only (see BSGRunContextObserverRegistrationCount)
 static _Atomic unsigned bsg_observerRegistrationCount;
 
@@ -238,7 +231,7 @@ static UIApplication * GetUIApplication(void) {
 static void InstallTimer(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-#if BSG_RUN_CONTEXT_TEST_HOOKS
+#if BSG_TEST_HOOKS
         atomic_fetch_add(&bsg_observerRegistrationCount, 1);
 #endif
         static dispatch_source_t timer;
@@ -383,7 +376,7 @@ static void ObserveMemoryPressure(void) {
 
 /// Adds the notification observers and memory pressure source. Called once per process.
 static void RegisterObservers(void) {
-#if BSG_RUN_CONTEXT_TEST_HOOKS
+#if BSG_TEST_HOOKS
     atomic_fetch_add(&bsg_observerRegistrationCount, 1);
 #endif
     CFNotificationCenterRef center = CFNotificationCenterGetLocalCenter();

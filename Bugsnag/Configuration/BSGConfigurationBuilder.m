@@ -107,6 +107,12 @@ static void LoadEndpoints(BugsnagConfiguration *config, NSMutableDictionary *opt
         if ([sessions isKindOfClass:[NSString class]]) {
             config.endpoints.sessions = sessions;
         }
+        // Lets an app whose notify endpoint is its own (On-Premise, or a proxy) keep remote config on without code:
+        // setting it marks the configuration endpoint as chosen by the app (see -[BugsnagConfiguration configurationURL]).
+        NSString *configuration = endpoints[BSG_KEYPATH(config.endpoints, configuration)];
+        if ([configuration isKindOfClass:[NSString class]]) {
+            config.endpoints.configuration = configuration;
+        }
     }
 }
 
