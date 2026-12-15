@@ -459,7 +459,7 @@ static void BSGApplyFileBackupSupportToCrashGeneratedFiles(BSGFileLocations *fil
             didCrash = YES;
         }
 #if BSG_HAVE_OOM_DETECTION
-        else {
+        else if (BSGOutOfMemoryDetectionIsEnabled()) {
             bsg_log_info(@"Last run terminated unexpectedly; possible Out Of Memory.");
             if (self.configuration.enabledErrorTypes.ooms) {
                 self.eventFromLastLaunch = [self generateOutOfMemoryEvent];
