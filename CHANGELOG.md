@@ -1,6 +1,18 @@
 Changelog
 =========
 
+## TBD
+
+### Enhancements
+
+* Out Of Memory detection can now be enabled in the iOS and tvOS simulator by setting the `BUGSNAG_SIMULATOR_OOM_DETECTION` environment variable.
+   [#2004](https://github.com/bugsnag/bugsnag-cocoa/pull/2004)
+
+### Bug Fixes
+
+* Fixed session handled and unhandled counts not being updated when `event.unhandled` is changed in an OnSendError callback, and `unhandledOverridden` not being set or cleared to match, so marking a crash as handled no longer counts it as a crash in stability scores.
+  [#1997](https://github.com/bugsnag/bugsnag-cocoa/pull/1997)
+
 ## 7.2.0 (2026-12-13)
 
 ### Enhancements
