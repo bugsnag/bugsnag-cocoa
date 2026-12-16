@@ -8,6 +8,7 @@
 #include <dispatch/dispatch.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <uuid/uuid.h>
 
 #include "BSGDefines.h"
@@ -104,6 +105,16 @@ static inline bool BSGRunContextWasLaunching(void) {
 #if BSG_HAVE_OOM_DETECTION
 static inline bool BSGRunContextWasMemoryWarning(void) {
     return bsg_lastRunContext && bsg_lastRunContext->memoryPressure > DISPATCH_MEMORYPRESSURE_NORMAL;
+}
+
+/// Off in the simulator, which has no per app memory limit, unless BUGSNAG_SIMULATOR_OOM_DETECTION
+/// is set because something gives the app one there.
+static inline bool BSGOutOfMemoryDetectionIsEnabled(void) {
+#if TARGET_OS_SIMULATOR
+    return getenv("BUGSNAG_SIMULATOR_OOM_DETECTION") != NULL;
+#else
+    return true;
+#endif
 }
 #endif
 
