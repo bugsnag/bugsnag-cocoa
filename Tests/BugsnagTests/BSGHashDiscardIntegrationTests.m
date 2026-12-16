@@ -29,8 +29,12 @@
     return self.mockConfiguration;
 }
 
-- (NSDate *)lastConfigUpdateTime {
-    return [NSDate date];
+// A new generation on every call, so the rules are rebuilt from mockConfiguration for every event.
+- (NSUInteger)configurationGeneration {
+    static NSUInteger generation = 0;
+    @synchronized (self) {
+        return ++generation;
+    }
 }
 
 - (BOOL)hasValidConfig {

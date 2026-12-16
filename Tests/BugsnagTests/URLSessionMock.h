@@ -12,6 +12,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 @interface URLSessionMock : NSObject
 
+/// The request passed to the last upload task.
+@property (nullable, nonatomic) NSURLRequest *lastRequest;
+
 - (void)mockData:(nullable NSData *)data response:(nullable NSURLResponse *)response error:(nullable NSError *)error;
 
 @end

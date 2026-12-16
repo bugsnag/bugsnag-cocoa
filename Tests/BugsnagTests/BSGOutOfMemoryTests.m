@@ -7,8 +7,21 @@
 #import "Bugsnag.h"
 #import "BugsnagClient+Private.h"
 #import "BugsnagConfiguration.h"
+#import "BugsnagEvent+Private.h"
+#import "BugsnagHandledState.h"
 #import "BugsnagSystemState.h"
 #import "BugsnagTestConstants.h"
+
+#if BSG_HAVE_OOM_DETECTION
+@interface BugsnagClient (BSGOutOfMemoryTests)
+- (void)computeDidCrashLastLaunch;
+@end
+
+static NSString * const BSGSimulatorOOMDetectionVariable = @"BUGSNAG_SIMULATOR_OOM_DETECTION";
+
+/// The previous run seen by -computeDidCrashLastLaunch in the tests below.
+static struct BSGRunContext fakeLastRunContext;
+#endif
 
 @interface BSGOutOfMemoryTests : BSGTestCase
 @end
@@ -148,5 +161,139 @@
     
     bsg_lastRunContext = oldContext;
 }
+
+#if BSG_HAVE_OOM_DETECTION
+
+#pragma mark - Last launch classification (-computeDidCrashLastLaunch)
+
+/// Starts a client, then runs -computeDidCrashLastLaunch again against a previous run that was killed while active in
+/// the foreground, after `lastRun` (if given) has changed it. `config` (if given) changes the configuration first.
+- (BugsnagClient *)clientAfterLastRun:(nullable void (^)(struct BSGRunContext *lastRun))lastRun
+                               config:(nullable void (^)(BugsnagConfiguration *config))config {
+    BugsnagConfiguration *configuration = [[BugsnagConfiguration alloc] initWithApiKey:DUMMY_APIKEY_32CHAR_1];
+    if (config) {
+        config(configuration);
+    }
+    BugsnagClient *client = [[BugsnagClient alloc] initWithConfiguration:configuration];
+    // -start runs the same check against this test process's real last run, and sends any event it makes. Keep
+    // simulator detection off until the fake last run is in place, so no real Out Of Memory event is made or sent.
+    const char *detection = getenv(BSGSimulatorOOMDetectionVariable.UTF8String);
+    NSString *detectionValue = detection ? @(detection) : nil;
+    [self setEnvironmentVariable:BSGSimulatorOOMDetectionVariable value:nil];
+    [client start];
+    [self setEnvironmentVariable:BSGSimulatorOOMDetectionVariable value:detectionValue];
+
+    // Nothing else may explain the termination: no crash or app hang from the last launch. The files are deleted as
+    // the SDK itself does once it has read them. Test order does not matter: bsg_kscrashstate_Tests resets the crash
+    // state in its -tearDown.
+    XCTAssertFalse(bsg_kscrashstate_currentState()->crashedLastLaunch,
+                   @"The crash state says the last launch crashed, so -computeDidCrashLastLaunch cannot reach the OOM check");
+    unlink(BSGFileLocations.current.flagHandledCrash.fileSystemRepresentation);
+    [NSFileManager.defaultManager removeItemAtPath:BSGFileLocations.current.appHangEvent error:nil];
+
+    // A copy of this run matches its boot time, bundle version and executable UUID, as after a kill.
+    fakeLastRunContext = *bsg_runContext;
+    fakeLastRunContext.isDebuggerAttached = false;
+    fakeLastRunContext.isLaunching = false;
+    fakeLastRunContext.isForeground = true;
+    fakeLastRunContext.isActive = true;
+    fakeLastRunContext.isTerminating = false;
+    fakeLastRunContext.thermalState = NSProcessInfoThermalStateNominal;
+    if (lastRun) {
+        lastRun(&fakeLastRunContext);
+    }
+    const struct BSGRunContext *originalLastRunContext = bsg_lastRunContext;
+    bsg_lastRunContext = &fakeLastRunContext;
+    [self addTeardownBlock:^{
+        bsg_lastRunContext = originalLastRunContext;
+    }];
+
+    client.eventFromLastLaunch = nil;
+    client.systemState.consecutiveLaunchCrashes = 0;
+    [client computeDidCrashLastLaunch];
+    return client;
+}
+
+- (void)assertOutOfMemoryEventFromLastLaunch:(BugsnagClient *)client {
+    XCTAssertTrue(client.lastRunInfo.crashed);
+    BugsnagEvent *event = client.eventFromLastLaunch;
+    XCTAssertNotNil(event);
+    XCTAssertEqualObjects(event.errors.firstObject.errorClass, @"Out Of Memory");
+    XCTAssertTrue(event.unhandled);
+    XCTAssertEqual(event.handledState.severityReasonType, LikelyOutOfMemory);
+}
+
+- (void)assertNothingFromLastLaunch:(BugsnagClient *)client {
+    XCTAssertFalse(client.lastRunInfo.crashed);
+    XCTAssertFalse(client.lastRunInfo.crashedDuringLaunch);
+    XCTAssertNil(client.eventFromLastLaunch);
+}
+
+- (void)testKilledLastRunWithoutSimulatorVariable {
+    [self setEnvironmentVariable:BSGSimulatorOOMDetectionVariable value:nil];
+    BugsnagClient *client = [self clientAfterLastRun:nil config:nil];
+#if TARGET_OS_SIMULATOR
+    // Off in the simulator unless the variable is set: same as before the variable existed.
+    [self assertNothingFromLastLaunch:client];
+#else
+    [self assertOutOfMemoryEventFromLastLaunch:client];
+#endif
+}
+
+- (void)testKilledLastRunWithSimulatorVariableIsOutOfMemory {
+    [self setEnvironmentVariable:BSGSimulatorOOMDetectionVariable value:@"1"];
+    BugsnagClient *client = [self clientAfterLastRun:nil config:nil];
+    [self assertOutOfMemoryEventFromLastLaunch:client];
+    XCTAssertFalse(client.lastRunInfo.crashedDuringLaunch);
+    XCTAssertEqual(client.lastRunInfo.consecutiveLaunchCrashes, 0);
+}
+
+- (void)testOutOfMemoryWithOOMsDisabledCreatesNoEvent {
+    [self setEnvironmentVariable:BSGSimulatorOOMDetectionVariable value:@"1"];
+    BugsnagClient *client = [self clientAfterLastRun:nil config:^(BugsnagConfiguration *config) {
+        config.enabledErrorTypes.ooms = NO;
+    }];
+    // Still counted as a crash, but not reported.
+    XCTAssertTrue(client.lastRunInfo.crashed);
+    XCTAssertNil(client.eventFromLastLaunch);
+}
+
+- (void)testCleanExitIsNotOutOfMemory {
+    [self setEnvironmentVariable:BSGSimulatorOOMDetectionVariable value:@"1"];
+    BugsnagClient *client = [self clientAfterLastRun:^(struct BSGRunContext *lastRun) {
+        lastRun->isTerminating = true;
+    } config:nil];
+    [self assertNothingFromLastLaunch:client];
+}
+
+- (void)testKillWithDebuggerAttachedIsNotOutOfMemory {
+    [self setEnvironmentVariable:BSGSimulatorOOMDetectionVariable value:@"1"];
+    BugsnagClient *client = [self clientAfterLastRun:^(struct BSGRunContext *lastRun) {
+        lastRun->isDebuggerAttached = true;
+    } config:nil];
+    [self assertNothingFromLastLaunch:client];
+}
+
+- (void)testKillInCriticalThermalStateIsThermalKillNotOutOfMemory {
+    [self setEnvironmentVariable:BSGSimulatorOOMDetectionVariable value:@"1"];
+    BugsnagClient *client = [self clientAfterLastRun:^(struct BSGRunContext *lastRun) {
+        lastRun->thermalState = NSProcessInfoThermalStateCritical;
+    } config:nil];
+    XCTAssertTrue(client.lastRunInfo.crashed);
+    XCTAssertEqualObjects(client.eventFromLastLaunch.errors.firstObject.errorClass, @"Thermal Kill");
+    XCTAssertEqual(client.eventFromLastLaunch.handledState.severityReasonType, ThermalKill);
+}
+
+- (void)testOutOfMemoryDuringLaunchIsLaunchCrash {
+    [self setEnvironmentVariable:BSGSimulatorOOMDetectionVariable value:@"1"];
+    BugsnagClient *client = [self clientAfterLastRun:^(struct BSGRunContext *lastRun) {
+        lastRun->isLaunching = true;
+    } config:nil];
+    [self assertOutOfMemoryEventFromLastLaunch:client];
+    XCTAssertTrue(client.lastRunInfo.crashedDuringLaunch);
+    XCTAssertEqual(client.lastRunInfo.consecutiveLaunchCrashes, 1);
+}
+
+#endif
 
 @end

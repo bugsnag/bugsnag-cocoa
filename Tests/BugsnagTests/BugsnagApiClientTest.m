@@ -55,6 +55,22 @@
     [self waitForExpectationsWithTimeout:1 handler:nil];
 }
 
+- (void)testUploadIsMarkedAsTheSDKsOwnForTheNetworkRequestPlugin {
+    // Event and session uploads must not be reported by BugsnagNetworkRequestPlugin as the app's requests: a failed
+    // upload would become an HTTPError event, itself uploaded.
+    NSURL *url = [NSURL URLWithString:@"https://notify.example.com"];
+    URLSessionMock *URLSession = [[URLSessionMock alloc] init];
+    [URLSession mockData:[NSData data]
+                response:[[NSHTTPURLResponse alloc] initWithURL:url statusCode:200 HTTPVersion:@"1.1" headerFields:nil]
+                   error:nil];
+    BSGPostJSONData((NSURLSession *)URLSession, [NSData data], @{}, url, ^(BSGDeliveryStatus status, NSError *error) {});
+
+    // The literal is the key BugsnagNetworkRequestPlugin checks, so a rename on one side fails here.
+    XCTAssertEqualObjects(BSGInternalRequestPropertyKey, @"com.bugsnag.internal-request");
+    XCTAssertEqualObjects([NSURLProtocol propertyForKey:@"com.bugsnag.internal-request" inRequest:URLSession.lastRequest], @YES);
+    XCTAssertNil([URLSession.lastRequest valueForHTTPHeaderField:@"com.bugsnag.internal-request"], @"the mark is not sent");
+}
+
 - (void)testNotConnectedToInternetError {
     NSURL *url = [NSURL URLWithString:@"https://example.com"];
     id URLSession = [[URLSessionMock alloc] init];

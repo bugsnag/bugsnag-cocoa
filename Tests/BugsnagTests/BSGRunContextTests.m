@@ -411,4 +411,18 @@ static void InitRunContextWithSimulatedProtection(NSString *path, NSString *prot
     [NSFileManager.defaultManager removeItemAtPath:path error:nil];
 }
 
+#if BSG_HAVE_OOM_DETECTION
+- (void)testOutOfMemoryDetectionIsEnabled {
+#if TARGET_OS_SIMULATOR
+    // Restores the variable's original value when the test ends.
+    [self setEnvironmentVariable:@"BUGSNAG_SIMULATOR_OOM_DETECTION" value:nil];
+    XCTAssertFalse(BSGOutOfMemoryDetectionIsEnabled());
+    [self setEnvironmentVariable:@"BUGSNAG_SIMULATOR_OOM_DETECTION" value:@"1"];
+    XCTAssertTrue(BSGOutOfMemoryDetectionIsEnabled());
+#else
+    XCTAssertTrue(BSGOutOfMemoryDetectionIsEnabled());
+#endif
+}
+#endif
+
 @end

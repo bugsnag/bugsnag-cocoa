@@ -58,6 +58,7 @@ static NSData *mock_nextData;
 @interface BugsnagNetworkRequestPluginTests : XCTestCase
 
 @property(nonatomic, strong) NSMutableArray<BugsnagBreadcrumb *> *breadcrumbs;
+@property(nonatomic) NSUInteger notifiedErrorCount;
 
 @end
 
@@ -76,6 +77,11 @@ API_AVAILABLE(macosx(10.12), ios(10.0), watchos(3.0), tvos(10.0)) {
     }
 }
 
+// The plugin reports HTTP errors through the client, which is this test case.
+- (void)notifyError:(NSError *)error options:(BugsnagErrorOptions *)options block:(BugsnagOnErrorBlock)block {
+    self.notifiedErrorCount++;
+}
+
 - (NSURLSessionConfiguration *)newMockSessionConfiguraion {
     NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
     config.protocolClasses = @[MockURLProtocol.class];
@@ -90,6 +96,7 @@ API_AVAILABLE(macosx(10.12), ios(10.0), watchos(3.0), tvos(10.0)) {
     [super setUp];
     [BSGURLSessionTracingDelegate setClient:(id)self];
     [self resetBreadcrumbs];
+    self.notifiedErrorCount = 0;
 }
 
 - (NSURLSessionConfiguration *)defaultConfig {
@@ -557,6 +564,55 @@ typedef void (^CompletionHandler)(NSData *data, NSURLResponse *response, NSError
     }
 }
 
+#pragma mark SDK's own requests
+
+// Bugsnag marks its own requests (the remote config fetch) with this NSURLProtocol property. Must match
+// BSGInternalRequestPropertyKey in BugsnagNetworkRequestPlugin and in Bugsnag's BSGRemoteConfigService.
+static NSString * const InternalRequestPropertyKey = @"com.bugsnag.internal-request";
+
+- (void)runRequestWithStatusCode:(NSInteger)statusCode markedAsInternal:(BOOL)internal {
+    [MockURLProtocol setNextStatusCode:statusCode data:[self dataOfLength:0]];
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:self.mockConfig];
+    NSMutableURLRequest *request = [[NSMutableURLRequest alloc]
+                                    initWithURL:[NSURL URLWithString:@"https://config.example.com/error-config"]];
+    if (internal) {
+        [NSURLProtocol setProperty:@YES forKey:InternalRequestPropertyKey inRequest:request];
+    }
+    [self runDataTaskWithSession:session request:request completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+    }];
+    [session finishTasksAndInvalidate];
+}
+
+- (void)testSDKsOwnFailedRequestIsNotReported {
+    BugsnagNetworkRequestFailuresConfiguration *config = [BugsnagNetworkRequestFailuresConfiguration new];
+    [config addHttpErrorCode:503];
+    __block NSUInteger callbackCount = 0;
+    [config addResponseCallback:^(BugsnagInstrumentedHTTPResponse *response) {
+        callbackCount++;
+    }];
+    [BSGURLSessionTracingDelegate setConfiguration:config breadcrumbsEnabled:YES];
+    [self addTeardownBlock:^{
+        [BSGURLSessionTracingDelegate setConfiguration:nil breadcrumbsEnabled:YES];
+    }];
+
+    [self runRequestWithStatusCode:503 markedAsInternal:YES];
+    XCTAssertEqual(self.notifiedErrorCount, 0, @"the SDK's own request is not reported as an HTTPError");
+    XCTAssertEqual(self.breadcrumbs.count, 0, @"or left as a breadcrumb");
+    XCTAssertEqual(callbackCount, 0, @"or passed to the app's response callbacks");
+
+    // The same failure on one of the app's own requests is still reported.
+    [self runRequestWithStatusCode:503 markedAsInternal:NO];
+    XCTAssertEqual(self.notifiedErrorCount, 1);
+    XCTAssertEqual(self.breadcrumbs.count, 1);
+    XCTAssertEqual(callbackCount, 1);
+}
+
+- (void)testSDKsOwnRequestLeavesNoBreadcrumbWhenOnlyBreadcrumbsAreEnabled {
+    [self runRequestWithStatusCode:200 markedAsInternal:YES];
+    XCTAssertEqual(self.breadcrumbs.count, 0);
+
+    [self runRequestWithStatusCode:200 markedAsInternal:NO];
+    XCTAssertEqual(self.breadcrumbs.count, 1, @"the app's own request still leaves one");
+}
+
 @end
-
-
