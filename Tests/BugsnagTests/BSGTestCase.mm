@@ -105,4 +105,22 @@ static void BSGEnsureCrashStateExists(void) {
 #endif
 }
 
+- (void)setEnvironmentVariable:(NSString *)name value:(nullable NSString *)value {
+    const char *original = getenv(name.UTF8String);
+    NSString *originalValue = original ? @(original) : nil;
+    // Teardown blocks run last-added first, so several calls for one variable end with its value before the first.
+    [self addTeardownBlock:^{
+        if (originalValue) {
+            setenv(name.UTF8String, originalValue.UTF8String, 1);
+        } else {
+            unsetenv(name.UTF8String);
+        }
+    }];
+    if (value) {
+        setenv(name.UTF8String, value.UTF8String, 1);
+    } else {
+        unsetenv(name.UTF8String);
+    }
+}
+
 @end

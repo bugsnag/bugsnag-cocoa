@@ -141,3 +141,27 @@ Feature: Callbacks can access and modify event information
     And I configure Bugsnag for "OnSendErrorPersistenceScenario"
     And I wait to receive an error
     Then the event "metaData.unexpected.message" is null
+
+  Scenario: Marking a crash as handled in OnSendError updates unhandledOverridden and the session counts
+    When I run "OnSendErrorMarkCrashHandledScenario" and relaunch the crashed app
+    And I configure Bugsnag for "OnSendErrorMarkCrashHandledScenario"
+    And I wait to receive an error
+    Then the error is valid for the error reporting API
+    And the exception "message" equals "OnSendErrorMarkCrashHandledScenario"
+    And the event "unhandled" is false
+    And the event "severityReason.type" equals "unhandledException"
+    And the event "severityReason.unhandledOverridden" is true
+    And the event "session.id" is not null
+    And the event "session.events.handled" equals 1
+    And the event "session.events.unhandled" equals 0
+
+  Scenario: Marking a handled error as unhandled in OnSendError updates unhandledOverridden and the session counts
+    When I run "OnSendErrorMarkHandledErrorUnhandledScenario"
+    And I wait to receive an error
+    Then the error is valid for the error reporting API
+    And the event "unhandled" is true
+    And the event "severityReason.type" equals "handledError"
+    And the event "severityReason.unhandledOverridden" is true
+    And the event "session.id" is not null
+    And the event "session.events.handled" equals 0
+    And the event "session.events.unhandled" equals 1

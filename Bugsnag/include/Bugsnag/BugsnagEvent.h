@@ -108,6 +108,11 @@ BUGSNAG_EXTERN
 /**
  * Whether the event was a crash (i.e. unhandled) or handled error in which the system
  * continued running.
+ *
+ * Changing this in an OnError callback updates the session's handled and unhandled counts.
+ * Changing it in an OnSendError callback updates the counts sent with this event only: events
+ * from the same session that have already been sent, or are sent later, keep their own counts.
+ * To reclassify errors from the current launch, change this in an OnError callback instead.
  */
 @property (readwrite, nonatomic) BOOL unhandled;
 
