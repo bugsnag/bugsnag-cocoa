@@ -11,11 +11,13 @@
 
 #import <UIKit/UIKit.h>
 
+#include <fcntl.h>
 #include <mach/mach_init.h>
 #include <mach/task_info.h>
 #include <mach/task.h>
 #include <os/proc.h>
 #include <sys/utsname.h>
+#include <unistd.h>
 
 #define MEGABYTE 0x100000
 
@@ -142,6 +144,58 @@ void onCrashHandler(const BSG_KSCrashReportWriter *writer) {
             ptr[page * pagesize] = 42; // Dirty each page
         }
     }
+}
+
+@end
+
+#pragma mark -
+
+/// Leaves a breadcrumb for every megabyte consumed, recording the number of the
+/// last one left in a file so that the OOM event can be checked to contain it.
+@interface OOMLastBreadcrumbScenario : OOMScenario
+@end
+
+@interface OOMScenario (Timer)
+- (void)timerFired;
+@end
+
+@implementation OOMLastBreadcrumbScenario {
+    int _progressFile;
+    unsigned long _progress;
+}
+
+static NSString * OOMLastBreadcrumbProgressPath(void) {
+    return [NSTemporaryDirectory() stringByAppendingPathComponent:@"oom_last_breadcrumb"];
+}
+
+- (void)configure {
+    [super configure];
+    // When relaunched after the OOM, report the number of the last breadcrumb that was left.
+    NSString *progress = [NSString stringWithContentsOfFile:OOMLastBreadcrumbProgressPath()
+                                                   encoding:NSUTF8StringEncoding error:nil];
+    [self.config addOnSendErrorBlock:^BOOL(BugsnagEvent *event) {
+        if (progress.length) {
+            [event addMetadata:@(progress.longLongValue) withKey:@"lastBreadcrumbNumber" toSection:@"oomTest"];
+        }
+        return true;
+    }];
+}
+
+- (void)run {
+    [[NSFileManager defaultManager] removeItemAtPath:OOMLastBreadcrumbProgressPath() error:nil];
+    _progressFile = open(OOMLastBreadcrumbProgressPath().fileSystemRepresentation, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    [super run];
+}
+
+- (void)timerFired {
+    _progress++;
+    [Bugsnag leaveBreadcrumbWithMessage:[NSString stringWithFormat:@"OOM progress %lu", _progress]];
+    // pwrite() completes into the kernel, so the recorded progress survives the process being killed.
+    // It is written after the breadcrumb so that the recorded number is never ahead of the breadcrumbs.
+    char buffer[21];
+    int length = snprintf(buffer, sizeof(buffer), "%020lu", _progress);
+    pwrite(_progressFile, buffer, (size_t)length, 0);
+    [super timerFired];
 }
 
 @end

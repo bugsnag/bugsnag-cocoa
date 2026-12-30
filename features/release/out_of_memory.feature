@@ -68,6 +68,27 @@ Feature: Out of memory errors
     And the event has a "manual" breadcrumb named "OOMLoadScenarioBreadcrumb"
     And the event has a "error" breadcrumb named "OOMLoadScenario"
 
+  Scenario: The last breadcrumb left before an out of memory error is included
+    When I run "OOMLastBreadcrumbScenario"
+    And I wait to receive a session
+    And I discard the oldest session
+
+    # Wait for app to be killed for using too much memory
+    Then the app is not running
+    # Wait because The launch_app command can fail when performed
+    # immediately after an app has stopped running
+    And I wait for 2 seconds
+
+    And I kill and relaunch the app
+    And I configure Bugsnag for "OOMLastBreadcrumbScenario"
+    And I wait to receive a session
+    And I discard the oldest session
+
+    And I wait to receive an error
+    Then the error is an OOM event
+    And the event "metaData.oomTest.lastBreadcrumbNumber" is an integer
+    And the event contains the last "OOM progress" breadcrumb recorded in "metaData.oomTest.lastBreadcrumbNumber"
+
   Scenario: Out of memory errors are disabled by AutoDetectErrors
     When I run "OOMAutoDetectErrorsScenario"
     And I wait to receive an error
