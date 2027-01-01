@@ -61,6 +61,14 @@ static BugsnagBreadcrumb * WithMessage(NSString *message) {
 - (NSArray<NSDictionary *> *)arrayValue;
 @end
 
+// Implemented by BugsnagBreadcrumbs itself (properties of its class extension)
+@interface BugsnagBreadcrumbs (PersistentStoreTesting)
+/// The persistent store's descriptor.
+- (int)fd;
+/// The number that names the store's current overflow files.
+- (uint32_t)generation;
+@end
+
 void awaitBreadcrumbSync(BugsnagBreadcrumbs *crumbs) {
     dispatch_sync(BSGGetFileSystemQueue(), ^{});
 }
@@ -727,7 +735,7 @@ static off_t SlotOffset(int slot) {
     for (int i = 0; i < 20; i++) {
         [self.crumbs addBreadcrumb:WithBlock(^(BugsnagBreadcrumb *crumb) {
             crumb.message = [NSString stringWithFormat:@"Crumb %d", i];
-            crumb.metadata = i % 2 ? @{@"padding": Padding(10000)} : nil;
+            crumb.metadata = i % 2 ? @{@"padding": Padding(10000)} : @{};
         })];
     }
     NSArray<NSString *> *messages = [[self.crumbs cachedBreadcrumbs] valueForKey:@"message"];
@@ -1013,6 +1021,265 @@ static off_t SlotOffset(int slot) {
     
     XCTAssertTrue([[NSFileManager defaultManager] removeItemAtPath:StorePath() error:nil]);
     self.crumbs = [self persistingBreadcrumbsWithMax:100];
+}
+
+#pragma mark - Write failures and concurrency
+
+/// Runs `block` while the store's descriptor refers to breadcrumbs.bin opened read-only, so that every pwrite() fails
+/// (EBADF). The original open file description, which holds the lock, is kept and put back afterwards.
+static void WithFailingWrites(BugsnagBreadcrumbs *crumbs, void (^ block)(void)) {
+    const int storeFd = crumbs.fd;
+    const int saved = dup(storeFd);
+    const int readOnly = open(StorePath().fileSystemRepresentation, O_RDONLY);
+    if (storeFd == -1 || saved == -1 || readOnly == -1 || dup2(readOnly, storeFd) == -1) {
+        [NSException raise:NSInternalInconsistencyException format:@"Could not make writes fail (%d)", errno];
+    }
+    close(readOnly);
+    block();
+    dup2(saved, storeFd);
+    close(saved);
+}
+
+/// The record a breadcrumb write starts with: the slot header with number 0, then the JSON.
+static NSData * SlotRecord(NSString *message) {
+    NSData *json = [NSJSONSerialization dataWithJSONObject:[WithMessage(message) objectValue] options:0 error:nil];
+    struct { uint64_t number; uint32_t length; uint32_t flags; } header = {0, (uint32_t)json.length, 0};
+    NSMutableData *record = [NSMutableData dataWithBytes:&header length:sizeof(header)];
+    [record appendData:json];
+    return record;
+}
+
+- (void)testFailedWriteIsNotReadAndRingContinues {
+    self.crumbs = [self persistingBreadcrumbsWithMax:3];
+    [self.crumbs removeAllBreadcrumbs];
+    for (int i = 1; i <= 4; i++) {
+        [self.crumbs addBreadcrumb:WithMessage([NSString stringWithFormat:@"Crumb %d", i])];
+    }
+    // Crumb 5 would replace Crumb 2 (slot 1), but nothing reaches the file: slot 1 keeps Crumb 2, whole
+    WithFailingWrites(self.crumbs, ^{
+        [self.crumbs addBreadcrumb:WithMessage(@"Crumb 5")];
+    });
+    XCTAssertEqualObjects([self.crumbs.breadcrumbs valueForKey:@"message"], (@[@"Crumb 3", @"Crumb 4", @"Crumb 5"]));
+    NSArray<NSString *> *messages = [[self.crumbs cachedBreadcrumbs] valueForKey:@"message"];
+    XCTAssertEqualObjects(messages, (@[@"Crumb 2", @"Crumb 3", @"Crumb 4"]));
+
+    // Once a later write succeeds, Crumb 2 is out of range: the failed breadcrumb is missing, nothing else
+    [self.crumbs addBreadcrumb:WithMessage(@"Crumb 6")];
+    messages = [[self.crumbs cachedBreadcrumbs] valueForKey:@"message"];
+    XCTAssertEqualObjects(messages, (@[@"Crumb 4", @"Crumb 6"]));
+
+    // The same at the next launch
+    BugsnagBreadcrumbs *nextLaunch = [self persistingBreadcrumbsWithMax:3];
+    XCTAssertEqualObjects([[nextLaunch cachedBreadcrumbs] valueForKey:@"message"], (@[@"Crumb 4", @"Crumb 6"]));
+}
+
+- (void)testShortRecordWriteNeverLeavesAValidMixedSlot {
+    // A short pwrite() writes the start of the buffer, which is the slot's number (0). Whatever part of the record
+    // lands, the slot is either left as it was or not read; never the old number with new data.
+    NSData *record = SlotRecord(@"Replacement");
+    const size_t lengths[] = {0, 8, 9, 12, 16, 17, 40, record.length - 1, record.length};
+    for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++) {
+        BugsnagBreadcrumbs *previousLaunch = [self persistingBreadcrumbsWithMax:100];
+        [previousLaunch removeAllBreadcrumbs];
+        for (int n = 1; n <= 3; n++) {
+            [previousLaunch addBreadcrumb:WithMessage([NSString stringWithFormat:@"Crumb %d", n])];
+        }
+        if (lengths[i]) {
+            XCTAssertTrue(WriteToStore(record.bytes, lengths[i], SlotOffset(1)));
+        }
+
+        self.crumbs = [self persistingBreadcrumbsWithMax:100];
+        NSArray<NSString *> *messages = [[self.crumbs cachedBreadcrumbs] valueForKey:@"message"];
+        NSArray<NSString *> *expected = lengths[i] ? @[@"Crumb 1", @"Crumb 3"] : @[@"Crumb 1", @"Crumb 2", @"Crumb 3"];
+        XCTAssertEqualObjects(messages, expected, @"after writing %zu of %lu bytes", lengths[i],
+                              (unsigned long)record.length);
+    }
+}
+
+- (void)testFailedOverflowFileIsNotUsed {
+    self.crumbs = [self persistingBreadcrumbsWithMax:10];
+    [self.crumbs removeAllBreadcrumbs];
+    [self.crumbs addBreadcrumb:WithMessage(@"Before")];
+    // The large breadcrumb is number 2; a directory in the way of its overflow file makes that file fail
+    NSString *blocker = [BreadcrumbsDirectory() stringByAppendingPathComponent:
+                         [NSString stringWithFormat:@"%08x-2.overflow", self.crumbs.generation]];
+    XCTAssertTrue([[NSFileManager defaultManager] createDirectoryAtPath:blocker withIntermediateDirectories:NO
+                                                             attributes:nil error:nil]);
+    [self addTeardownBlock:^{
+        // Also if an assertion below fails, so that later tests do not find it
+        [[NSFileManager defaultManager] removeItemAtPath:blocker error:nil];
+    }];
+    [self.crumbs addBreadcrumb:WithBlock(^(BugsnagBreadcrumb *crumb) {
+        crumb.message = @"Large";
+        crumb.metadata = @{@"padding": Padding(10000)};
+    })];
+    [self.crumbs addBreadcrumb:WithMessage(@"After")];
+
+    XCTAssertEqualObjects([self.crumbs.breadcrumbs valueForKey:@"message"], (@[@"Before", @"Large", @"After"]));
+    NSArray<NSString *> *messages = [[self.crumbs cachedBreadcrumbs] valueForKey:@"message"];
+    XCTAssertEqualObjects(messages, (@[@"Before", @"After"]));
+}
+
+- (void)testConcurrentWritersKeepDiskInMemoryOrder {
+    self.crumbs = [self persistingBreadcrumbsWithMax:50];
+    [self.crumbs removeAllBreadcrumbs];
+    BugsnagBreadcrumbs *crumbs = self.crumbs;
+    NSString *padding = Padding(6000);
+    dispatch_apply(8, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t thread) {
+        for (int i = 0; i < 40; i++) {
+            [crumbs addBreadcrumb:WithBlock(^(BugsnagBreadcrumb *crumb) {
+                crumb.message = [NSString stringWithFormat:@"Thread %zu crumb %d", thread, i];
+                // Some too large for a slot, so overflow files are written meanwhile
+                crumb.metadata = i % 7 == 0 ? @{@"padding": padding} : @{};
+            })];
+        }
+    });
+    NSArray<NSString *> *memory = [crumbs.breadcrumbs valueForKey:@"message"];
+    XCTAssertEqual(memory.count, 50);
+    XCTAssertEqualObjects([[crumbs cachedBreadcrumbs] valueForKey:@"message"], memory);
+
+    BugsnagBreadcrumbs *nextLaunch = [self persistingBreadcrumbsWithMax:50];
+    XCTAssertEqualObjects([[nextLaunch cachedBreadcrumbs] valueForKey:@"message"], memory);
+}
+
+- (void)testHandoverDuringConcurrentWritesDoesNotDeadlock {
+    const NSUInteger max = 20;
+    NSObject *guard = [[NSObject alloc] init];
+    __block BugsnagBreadcrumbs *current = [self persistingBreadcrumbsWithMax:max];
+    [current removeAllBreadcrumbs];
+    BugsnagBreadcrumbs * (^ currentStore)(void) = ^{
+        @synchronized (guard) {
+            return current;
+        }
+    };
+    // The in-memory breadcrumb list is global, but each instance guards it with its own lock, so two instances must
+    // not change it at the same time (as in earlier SDK versions; the SDK uses one instance). The test therefore lets
+    // one thread at a time change it; the persistent store's locks and queue are still used concurrently.
+    NSObject *memoryListLock = [[NSObject alloc] init];
+    NSString *padding = Padding(6000);
+    dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    dispatch_group_t group = dispatch_group_create();
+
+    // Writers: small and large breadcrumbs, so overflow files are written during the handovers
+    for (int thread = 0; thread < 4; thread++) {
+        dispatch_group_async(group, queue, ^{
+            for (int i = 0; i < 300; i++) {
+                BugsnagBreadcrumb *breadcrumb = WithBlock(^(BugsnagBreadcrumb *crumb) {
+                    crumb.message = [NSString stringWithFormat:@"T%d-%d", thread, i];
+                    crumb.metadata = i % 3 == 0 ? @{@"padding": padding} : @{};
+                });
+                @synchronized (memoryListLock) {
+                    [currentStore() addBreadcrumb:breadcrumb];
+                }
+            }
+        });
+    }
+    // A reader: waits for the overflow queue, then takes the store's lock
+    dispatch_group_async(group, queue, ^{
+        for (int i = 0; i < 50; i++) {
+            (void)[currentStore() cachedBreadcrumbs];
+        }
+    });
+    // Handovers: a new store takes the file over (class lock, overflow queue, old store's lock), sometimes resetting it
+    dispatch_group_async(group, queue, ^{
+        for (int i = 0; i < 30; i++) {
+            BugsnagBreadcrumbs *next = [self persistingBreadcrumbsWithMax:max];
+            if (i % 10 == 0) {
+                @synchronized (memoryListLock) {
+                    [next removeAllBreadcrumbs];
+                }
+            }
+            @synchronized (guard) {
+                current = next;
+            }
+            usleep(1000);
+        }
+    });
+
+    XCTAssertEqual(dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC)), 0,
+                   @"Writers, reader and handovers did not finish: deadlock?");
+
+    // The last store holds a consistent ring: at most max breadcrumbs, each thread's in the order it left them
+    BugsnagBreadcrumbs *last = currentStore();
+    NSArray<BugsnagBreadcrumb *> *persisted = [last cachedBreadcrumbs];
+    XCTAssertLessThanOrEqual(persisted.count, max);
+    int lastIndex[4] = {-1, -1, -1, -1};
+    for (BugsnagBreadcrumb *crumb in persisted) {
+        int thread = -1, index = -1;
+        XCTAssertEqual(sscanf(crumb.message.UTF8String, "T%d-%d", &thread, &index), 2, @"%@", crumb.message);
+        if (thread < 0 || thread > 3) {
+            XCTFail(@"Unexpected breadcrumb %@", crumb.message);
+            continue;
+        }
+        XCTAssertGreaterThan(index, lastIndex[thread], @"%@ is out of order", crumb.message);
+        lastIndex[thread] = index;
+        if (index % 3 == 0) {
+            XCTAssertEqualObjects(crumb.metadata[@"padding"], padding, @"%@ is incomplete", crumb.message);
+        }
+    }
+    XCTAssertLessThanOrEqual(OverflowFiles().count, max);
+    self.crumbs = last;
+}
+
+- (void)testResetWhileOverflowFilesAreBeingWritten {
+    self.crumbs = [self persistingBreadcrumbsWithMax:5];
+    [self.crumbs removeAllBreadcrumbs];
+    for (int i = 0; i < 5; i++) {
+        [self.crumbs addBreadcrumb:WithBlock(^(BugsnagBreadcrumb *crumb) {
+            crumb.message = [NSString stringWithFormat:@"Large %d", i];
+            crumb.metadata = @{@"padding": Padding(20000)};
+        })];
+    }
+    // No wait for the overflow queue: the files may still be being written
+    [self.crumbs removeAllBreadcrumbs];
+    [self.crumbs addBreadcrumb:WithMessage(@"After reset")];
+    [self.crumbs addBreadcrumb:WithBlock(^(BugsnagBreadcrumb *crumb) {
+        crumb.message = @"Large after reset";
+        crumb.metadata = @{@"padding": Padding(20000)};
+    })];
+
+    // Waits for the overflow queue, so every write from before the reset has finished
+    NSArray<NSString *> *messages = [[self.crumbs cachedBreadcrumbs] valueForKey:@"message"];
+    XCTAssertEqualObjects(messages, (@[@"After reset", @"Large after reset"]));
+    XCTAssertEqual(OverflowFiles().count, 1, @"%@", OverflowFiles());
+    NSString *expectedFile = [NSString stringWithFormat:@"%08x-2.overflow", self.crumbs.generation];
+    XCTAssertEqualObjects(OverflowFiles().firstObject.lastPathComponent, expectedFile);
+
+    // The next launch reads only what was written after the reset
+    BugsnagBreadcrumbs *nextLaunch = [self persistingBreadcrumbsWithMax:5];
+    NSArray<BugsnagBreadcrumb *> *recovered = [nextLaunch cachedBreadcrumbs];
+    XCTAssertEqualObjects([recovered valueForKey:@"message"], (@[@"After reset", @"Large after reset"]));
+    XCTAssertEqualObjects(recovered.lastObject.metadata[@"padding"], Padding(20000));
+    self.crumbs = nextLaunch;
+}
+
+- (void)testDamagedLegacyFilesAreSkippedAndRemoved {
+    BugsnagBreadcrumbs *previousLaunch = [self persistingBreadcrumbsWithMax:100];
+    [previousLaunch removeAllBreadcrumbs];
+    awaitBreadcrumbSync(previousLaunch);
+
+    NSString *directory = BreadcrumbsDirectory();
+    NSData *valid0 = [NSJSONSerialization dataWithJSONObject:[WithMessage(@"Legacy 0") objectValue] options:0 error:nil];
+    NSData *valid3 = [NSJSONSerialization dataWithJSONObject:[WithMessage(@"Legacy 3") objectValue] options:0 error:nil];
+    NSDictionary<NSString *, NSData *> *files = @{
+        @"0.json": valid0,
+        @"1.json": [@"{\"timestamp\":" dataUsingEncoding:NSUTF8StringEncoding], // cut short
+        @"2.json": [NSData data],                                              // empty
+        @"3.json": valid3,
+        @"4.json": [@"[1,2,3]" dataUsingEncoding:NSUTF8StringEncoding],        // not a breadcrumb
+    };
+    for (NSString *name in files) {
+        XCTAssertTrue([files[name] writeToFile:[directory stringByAppendingPathComponent:name] atomically:NO]);
+    }
+
+    self.crumbs = [self persistingBreadcrumbsWithMax:100];
+    NSArray<NSString *> *messages = [[self.crumbs cachedBreadcrumbs] valueForKey:@"message"];
+    XCTAssertEqualObjects(messages, (@[@"Legacy 0", @"Legacy 3"]));
+
+    [self.crumbs removeAllBreadcrumbs];
+    awaitBreadcrumbSync(self.crumbs);
+    XCTAssertEqualObjects([[NSFileManager defaultManager] contentsOfDirectoryAtPath:directory error:nil],
+                          @[@"breadcrumbs.bin"]);
 }
 
 - (void)testShouldNotCacheBreadcrumbsIfOOMsAndThermalKillsAreNotSupported {

@@ -106,7 +106,7 @@ struct bsg_breadcrumb_store_header {
 struct bsg_breadcrumb_slot_header {
     uint64_t number;    // 0 if the slot is empty or being written
     uint32_t length;    // Length of the JSON
-    uint32_t flags;     // BSGBreadcrumbSlotOverflow if the JSON is in "<number>.overflow"
+    uint32_t flags;     // BSGBreadcrumbSlotOverflow if the JSON is in "<generation>-<number>.overflow"
 };
 
 _Static_assert(sizeof(struct bsg_breadcrumb_slot_header) == 16, "slot header must be 16 bytes");
