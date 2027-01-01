@@ -166,6 +166,14 @@ static BOOL BSGBreadcrumbStoreReadHeader(int fd, struct bsg_breadcrumb_store_hea
             header->slotCount > 0 && header->slotCount <= BSGBreadcrumbStoreMaxSlotCount);
 }
 
+/// Whether breadcrumbs.bin may have been initialised by a launch with this version of the SDK, given that it has no
+/// valid header: YES unless it is empty. An empty file is what a store creates when it opens (at the first launch after
+/// an upgrade, before the previous launch's breadcrumbs are read); contents without a valid header are a damaged store.
+static BOOL BSGBreadcrumbStoreWithoutHeaderMayBeInitialised(int fd) {
+    struct stat st;
+    return fstat(fd, &st) != 0 || st.st_size != 0;
+}
+
 /// Whether `header` can be a breadcrumb written to `slot` of a ring of `slotCount` slots.
 static BOOL BSGBreadcrumbSlotIsValid(const struct bsg_breadcrumb_slot_header *header, uint32_t slot, uint32_t slotCount) {
     if (header->number == 0 || (header->number - 1) % slotCount != slot || header->length == 0) {
@@ -793,21 +801,23 @@ static __weak BugsnagBreadcrumbs *g_openStore;
 }
 
 /// Whether breadcrumbs.bin may have been initialised by a launch with this version of the SDK: YES unless it does not
-/// exist or has no valid header. (If it cannot be checked, legacy files might be older than it, so it is assumed to
-/// have been.) For a store that could not open the file for writing (e.g. another process has it locked).
+/// exist or is empty. (If it cannot be checked, legacy files might be older than it, so it is assumed to have been.)
+/// For a store that could not open the file for writing (e.g. another process has it locked).
 - (BOOL)storeFileMayBeInitialised {
     const int fd = BSGOpenFileWithoutFollowingLinks([self storePath], O_RDONLY);
     if (fd == -1) {
         return errno != ENOENT;
     }
     struct bsg_breadcrumb_store_header header;
-    const BOOL initialised = BSGBreadcrumbStoreReadHeader(fd, &header);
+    const BOOL initialised = (BSGBreadcrumbStoreReadHeader(fd, &header) ||
+                              BSGBreadcrumbStoreWithoutHeaderMayBeInitialised(fd));
     close(fd);
     return initialised;
 }
 
-/// The JSON of the breadcrumbs in the store, oldest first, or nil if breadcrumbs.bin has never been initialised (no
-/// launch with this version of the SDK has reset it). Must be called under the store's lock (self).
+/// The JSON of the breadcrumbs in the store, oldest first, or nil if breadcrumbs.bin has never been initialised (it is
+/// missing or empty: no launch with this version of the SDK has reset it).
+/// Must be called under the store's lock (self).
 /// Each record is referred to only by the array, so that -cachedBreadcrumbs can release it once it has been parsed.
 - (nullable NSMutableArray<NSData *> *)storedRecords {
     if (self.storeState != BSGBreadcrumbStoreStateOpen) {
@@ -818,7 +828,8 @@ static __weak BugsnagBreadcrumbs *g_openStore;
     const int fd = self.fd;
     struct bsg_breadcrumb_store_header header;
     if (!BSGBreadcrumbStoreReadHeader(fd, &header)) {
-        return nil;
+        // Its breadcrumbs cannot be read, but if it has been initialised any legacy files are older than it
+        return BSGBreadcrumbStoreWithoutHeaderMayBeInitialised(fd) ? [NSMutableArray array] : nil;
     }
     // The file may have been written with a different maxBreadcrumbs, so its own slot count is used
     const uint32_t slotCount = header.slotCount;

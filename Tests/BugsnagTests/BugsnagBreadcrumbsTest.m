@@ -947,6 +947,50 @@ static off_t SlotOffset(int slot) {
     XCTAssertEqualObjects(messages, @[@"Crumb 2"]);
 }
 
+- (void)testCorruptHeaderDoesNotFallBackToLegacyFiles {
+    self.crumbs = nil;
+    @autoreleasepool {
+        BugsnagBreadcrumbs *previousLaunch = [self persistingBreadcrumbsWithMax:10];
+        [previousLaunch removeAllBreadcrumbs];
+        [previousLaunch addBreadcrumb:WithMessage(@"Previous launch")];
+        awaitBreadcrumbSync(previousLaunch);
+    }
+    // No store in this process has the file open now. A legacy file from an even earlier launch:
+    NSString *legacyFile = [BreadcrumbsDirectory() stringByAppendingPathComponent:@"0.json"];
+    NSData *legacy = [NSJSONSerialization dataWithJSONObject:[WithMessage(@"Legacy") objectValue] options:0 error:nil];
+    XCTAssertTrue([legacy writeToFile:legacyFile atomically:NO]);
+    // The header is damaged, but the file has contents, so a launch with this version of the SDK wrote it
+    const uint32_t garbage = 0xdeadbeef;
+    XCTAssertTrue(WriteToStore(&garbage, sizeof(garbage), 0));
+
+    // Locked by another process, so read without opening the store
+    int fd = open(StorePath().fileSystemRepresentation, O_RDONLY);
+    XCTAssertNotEqual(fd, -1);
+    XCTAssertEqual(flock(fd, LOCK_EX | LOCK_NB), 0);
+    @autoreleasepool {
+        BugsnagBreadcrumbs *store = [self persistingBreadcrumbsWithMax:10];
+        XCTAssertEqualObjects([store cachedBreadcrumbs], @[]);
+    }
+    close(fd);
+
+    // Opened by the store
+    @autoreleasepool {
+        BugsnagBreadcrumbs *store = [self persistingBreadcrumbsWithMax:10];
+        XCTAssertEqualObjects([store cachedBreadcrumbs], @[]);
+    }
+
+    // An empty breadcrumbs.bin is what the first launch after an upgrade opens (the store creates it before reading
+    // the previous launch's breadcrumbs), so the legacy files are read
+    int emptyFd = open(StorePath().fileSystemRepresentation, O_WRONLY | O_TRUNC);
+    XCTAssertNotEqual(emptyFd, -1);
+    close(emptyFd);
+    @autoreleasepool {
+        BugsnagBreadcrumbs *store = [self persistingBreadcrumbsWithMax:10];
+        XCTAssertEqualObjects([[store cachedBreadcrumbs] valueForKey:@"message"], @[@"Legacy"]);
+    }
+    self.crumbs = [self persistingBreadcrumbsWithMax:100];
+}
+
 - (void)testIncompleteSlotIsIgnored {
     BugsnagBreadcrumbs *previousLaunch = [self persistingBreadcrumbsWithMax:100];
     [previousLaunch removeAllBreadcrumbs];
