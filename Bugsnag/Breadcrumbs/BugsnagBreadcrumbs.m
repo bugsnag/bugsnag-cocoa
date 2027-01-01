@@ -180,8 +180,12 @@ static dispatch_queue_t BSGBreadcrumbOverflowQueue(void) {
     static dispatch_once_t onceToken;
     static dispatch_queue_t queue;
     dispatch_once(&onceToken, ^{
-        queue = dispatch_queue_create("com.bugsnag.breadcrumbs.overflow",
-                                      dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+        // Objects autoreleased by a block are released when it ends: otherwise they would only be released when the
+        // queue goes idle, so during a burst of large breadcrumbs they (and the JSON they refer to) would accumulate.
+        dispatch_queue_attr_t attributes =
+        dispatch_queue_attr_make_with_autorelease_frequency(DISPATCH_QUEUE_SERIAL, DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM);
+        attributes = dispatch_queue_attr_make_with_qos_class(attributes, QOS_CLASS_UTILITY, 0);
+        queue = dispatch_queue_create("com.bugsnag.breadcrumbs.overflow", attributes);
     });
     return queue;
 }
@@ -687,20 +691,21 @@ static __weak BugsnagBreadcrumbs *g_openStore;
 }
 
 /// The JSON of the breadcrumbs in the store, oldest first. Must be called under the store's lock (self).
-- (NSArray<NSData *> *)storedRecords {
+/// Each record is referred to only by the array, so that -cachedBreadcrumbs can release it once it has been parsed.
+- (NSMutableArray<NSData *> *)storedRecords {
     if (self.storeState != BSGBreadcrumbStoreStateOpen) {
-        return @[];
+        return [NSMutableArray array];
     }
     const int fd = self.fd;
     struct bsg_breadcrumb_store_header header;
     if (!BSGBreadcrumbStoreReadHeader(fd, &header)) {
-        return @[];
+        return [NSMutableArray array];
     }
     // The file may have been written with a different maxBreadcrumbs, so its own slot count is used
     const uint32_t slotCount = header.slotCount;
     struct bsg_breadcrumb_slot_header *slots = calloc(slotCount, sizeof(*slots));
     if (!slots) {
-        return @[];
+        return [NSMutableArray array];
     }
     uint64_t newest = 0;
     for (uint32_t slot = 0; slot < slotCount; slot++) {
@@ -721,22 +726,24 @@ static __weak BugsnagBreadcrumbs *g_openStore;
         if (slots[slot].number != number) {
             continue;
         }
-        NSData *data = nil;
-        if (slots[slot].flags == BSGBreadcrumbSlotOverflow) {
-            data = [NSData dataWithContentsOfFile:[self overflowPathForGeneration:header.generation number:number]];
-            if (data.length != slots[slot].length) {
-                bsg_log_debug(@"Persisted breadcrumb %llu is missing or incomplete", (unsigned long long)number);
-                data = nil;
+        @autoreleasepool {
+            NSData *data = nil;
+            if (slots[slot].flags == BSGBreadcrumbSlotOverflow) {
+                data = [NSData dataWithContentsOfFile:[self overflowPathForGeneration:header.generation number:number]];
+                if (data.length != slots[slot].length) {
+                    bsg_log_debug(@"Persisted breadcrumb %llu is missing or incomplete", (unsigned long long)number);
+                    data = nil;
+                }
+            } else {
+                NSMutableData *buffer = [NSMutableData dataWithLength:slots[slot].length];
+                if (buffer && BSGBreadcrumbStoreRead(fd, buffer.mutableBytes, buffer.length,
+                                                     BSGBreadcrumbSlotOffset(slot) + (off_t)sizeof(slots[slot]))) {
+                    data = buffer;
+                }
             }
-        } else {
-            NSMutableData *buffer = [NSMutableData dataWithLength:slots[slot].length];
-            if (buffer && BSGBreadcrumbStoreRead(fd, buffer.mutableBytes, buffer.length,
-                                                 BSGBreadcrumbSlotOffset(slot) + (off_t)sizeof(slots[slot]))) {
-                data = buffer;
+            if (data) {
+                [records addObject:data];
             }
-        }
-        if (data) {
-            [records addObject:data];
         }
     }
     free(slots);
@@ -746,7 +753,7 @@ static __weak BugsnagBreadcrumbs *g_openStore;
 - (NSArray<BugsnagBreadcrumb *> *)cachedBreadcrumbs {
     // Overflow files being written are completed first
     dispatch_sync(BSGBreadcrumbOverflowQueue(), ^{});
-    NSArray<NSData *> *records;
+    NSMutableArray<NSData *> *records;
     @synchronized (self) {
         records = [self storedRecords];
         if (!records.count) {
@@ -758,23 +765,29 @@ static __weak BugsnagBreadcrumbs *g_openStore;
 
     if (records.count > self.maxBreadcrumbs) {
         // maxBreadcrumbs may have been decreased since they were written
-        records = [records subarrayWithRange:NSMakeRange(records.count - self.maxBreadcrumbs, self.maxBreadcrumbs)];
+        [records removeObjectsInRange:NSMakeRange(0, records.count - self.maxBreadcrumbs)];
     }
 
+    // Each record is released once parsed, so that the JSON of all of them and all their breadcrumbs are not held at
+    // the same time (large breadcrumbs can each be megabytes)
     NSMutableArray<BugsnagBreadcrumb *> *breadcrumbs = [NSMutableArray arrayWithCapacity:records.count];
-    for (NSData *data in records) {
-        NSError *error = nil;
-        NSDictionary *JSONObject = BSGJSONDictionaryFromData(data, 0, &error);
-        if (!JSONObject) {
-            bsg_log_err(@"Unable to parse breadcrumb: %@", error);
-            continue;
+    for (NSUInteger i = 0; i < records.count; i++) {
+        @autoreleasepool {
+            NSData *data = records[i];
+            records[i] = (id)[NSNull null];
+            NSError *error = nil;
+            NSDictionary *JSONObject = BSGJSONDictionaryFromData(data, 0, &error);
+            if (!JSONObject) {
+                bsg_log_err(@"Unable to parse breadcrumb: %@", error);
+                continue;
+            }
+            BugsnagBreadcrumb *breadcrumb = [BugsnagBreadcrumb breadcrumbFromDict:JSONObject];
+            if (!breadcrumb) {
+                bsg_log_err(@"Unexpected breadcrumb payload in persisted breadcrumbs");
+                continue;
+            }
+            [breadcrumbs addObject:breadcrumb];
         }
-        BugsnagBreadcrumb *breadcrumb = [BugsnagBreadcrumb breadcrumbFromDict:JSONObject];
-        if (!breadcrumb) {
-            bsg_log_err(@"Unexpected breadcrumb payload in persisted breadcrumbs");
-            continue;
-        }
-        [breadcrumbs addObject:breadcrumb];
     }
     return breadcrumbs;
 }
@@ -857,7 +870,7 @@ static __weak BugsnagBreadcrumbs *g_openStore;
 // Earlier versions of the SDK persisted each breadcrumb as a separate file named "<number>.json".
 //
 
-- (NSArray<NSData *> *)legacyBreadcrumbFileContents {
+- (NSMutableArray<NSData *> *)legacyBreadcrumbFileContents {
     NSArray<NSString *> *filenames = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:self.breadcrumbsPath error:nil];
 
     NSMutableArray<NSString *> *legacyFiles = [NSMutableArray array];
@@ -879,14 +892,16 @@ static __weak BugsnagBreadcrumbs *g_openStore;
 
     NSMutableArray<NSData *> *contents = [NSMutableArray arrayWithCapacity:legacyFiles.count];
     for (NSString *file in legacyFiles) {
-        NSError *error = nil;
-        NSString *path = [self.breadcrumbsPath stringByAppendingPathComponent:file];
-        NSData *data = [NSData dataWithContentsOfFile:path options:0 error:&error];
-        if (!data) {
-            bsg_log_err(@"Unable to read breadcrumb: %@", error);
-            continue;
+        @autoreleasepool {
+            NSError *error = nil;
+            NSString *path = [self.breadcrumbsPath stringByAppendingPathComponent:file];
+            NSData *data = [NSData dataWithContentsOfFile:path options:0 error:&error];
+            if (!data) {
+                bsg_log_err(@"Unable to read breadcrumb: %@", error);
+                continue;
+            }
+            [contents addObject:data];
         }
-        [contents addObject:data];
     }
 
     return contents;

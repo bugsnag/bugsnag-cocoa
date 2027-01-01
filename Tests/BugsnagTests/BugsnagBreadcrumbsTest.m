@@ -1060,6 +1060,12 @@ static off_t SlotOffset(int slot) {
     [self addTeardownBlock:^{
         chmod(storePath.fileSystemRepresentation, 0600);
     }];
+    const int probe = open(storePath.fileSystemRepresentation, O_RDONLY);
+    if (probe != -1) {
+        close(probe);
+        XCTSkip(@"Permissions do not stop this process opening the file (e.g. it runs as root)");
+    }
+    XCTAssertEqual(errno, EACCES);
 
     BugsnagConfiguration *config = [[BugsnagConfiguration alloc] initWithApiKey:DUMMY_APIKEY_32CHAR_1];
     config.enabledErrorTypes.ooms = NO;
