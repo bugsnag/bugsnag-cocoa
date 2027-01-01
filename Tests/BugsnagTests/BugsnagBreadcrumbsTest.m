@@ -1511,6 +1511,71 @@ static NSData * SlotRecord(NSString *message) {
     XCTAssertTrue([[NSFileManager defaultManager] fileExistsAtPath:target]);
 }
 
+- (void)testOnlyFilesWithTheSDKsNamesAreReadOrRemoved {
+    BugsnagBreadcrumbs *previousLaunch = [self persistingBreadcrumbsWithMax:100];
+    [previousLaunch removeAllBreadcrumbs];
+    awaitBreadcrumbSync(previousLaunch);
+
+    NSString *directory = BreadcrumbsDirectory();
+    NSData * (^ json)(NSString *) = ^(NSString *message) {
+        return [NSJSONSerialization dataWithJSONObject:[WithMessage(message) objectValue] options:0 error:nil];
+    };
+    NSDictionary<NSString *, NSData *> *sdkFiles = @{
+        @"5.json": json(@"Legacy 5"),
+        @".dat.nosync43c9.RZFc3z": [NSData data],
+        @"0000abcd-3.overflow": [NSData data], // another generation's
+    };
+    NSDictionary<NSString *, NSData *> *otherFiles = @{
+        @"notes.txt": [NSData data],
+        @"x.json": json(@"Not a breadcrumb file"),
+        @"12a.json": json(@"Not a breadcrumb file either"),
+        @".json": [NSData data],
+        @".hidden": [NSData data],
+        @"abc.overflow": [NSData data],
+        @"0000abcg-1.overflow": [NSData data],
+        @"0000ABCD-1.overflow": [NSData data],
+        @"0000abcd-.overflow": [NSData data],
+        @"0000abcd-1x.overflow": [NSData data],
+    };
+    for (NSDictionary<NSString *, NSData *> *files in @[sdkFiles, otherFiles]) {
+        for (NSString *name in files) {
+            XCTAssertTrue([files[name] writeToFile:[directory stringByAppendingPathComponent:name] atomically:NO]);
+        }
+    }
+    [self addTeardownBlock:^{
+        for (NSString *name in otherFiles) {
+            [[NSFileManager defaultManager] removeItemAtPath:[directory stringByAppendingPathComponent:name] error:nil];
+        }
+    }];
+
+    @autoreleasepool {
+        // Only "<number>.json" is read as a breadcrumb of an earlier version
+        BugsnagBreadcrumbs *store = [self persistingBreadcrumbsWithMax:100];
+        XCTAssertEqualObjects([[store cachedBreadcrumbs] valueForKey:@"message"], @[@"Legacy 5"]);
+
+        // Cleanup, by a store that resets breadcrumbs.bin and (below) by one that removes it, leaves other files alone
+        [store removeAllBreadcrumbs];
+        (void)[store cachedBreadcrumbs]; // Waits for the overflow queue
+        awaitBreadcrumbSync(store);
+        NSSet<NSString *> *expected = [NSSet setWithArray:[otherFiles.allKeys arrayByAddingObject:@"breadcrumbs.bin"]];
+        XCTAssertEqualObjects([NSSet setWithArray:[[NSFileManager defaultManager] contentsOfDirectoryAtPath:directory
+                                                                                                     error:nil]],
+                              expected);
+    }
+    // No store in this process has breadcrumbs.bin open now
+
+    BugsnagConfiguration *config = [[BugsnagConfiguration alloc] initWithApiKey:DUMMY_APIKEY_32CHAR_1];
+    config.enabledErrorTypes.ooms = NO;
+    config.enabledErrorTypes.thermalKills = NO;
+    BugsnagBreadcrumbs *notPersisting = [[BugsnagBreadcrumbs alloc] initWithConfiguration:config];
+    [notPersisting removeAllBreadcrumbs];
+    awaitBreadcrumbSync(notPersisting);
+    XCTAssertEqualObjects([NSSet setWithArray:[[NSFileManager defaultManager] contentsOfDirectoryAtPath:directory
+                                                                                                 error:nil]],
+                          [NSSet setWithArray:otherFiles.allKeys]);
+    self.crumbs = [self persistingBreadcrumbsWithMax:100];
+}
+
 - (void)testShouldNotCacheBreadcrumbsIfOOMsAndThermalKillsAreNotSupported {
     BugsnagConfiguration *config = [[BugsnagConfiguration alloc] initWithApiKey:DUMMY_APIKEY_32CHAR_1];
     config.enabledErrorTypes.thermalKills = NO;

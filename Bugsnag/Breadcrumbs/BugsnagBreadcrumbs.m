@@ -195,6 +195,47 @@ static NSString * BSGBreadcrumbOverflowName(uint32_t generation, uint64_t number
     return [NSString stringWithFormat:@"%08x-%llu.%@", generation, (unsigned long long)number, BSGBreadcrumbOverflowExtension];
 }
 
+// Only files with the exact names the SDK writes are read or deleted; anything else in the directory is left alone.
+
+/// Whether `length` characters of `name` from `start` are decimal digits (at least one).
+static BOOL BSGBreadcrumbNameHasDigits(NSString *name, NSUInteger start, NSUInteger length) {
+    if (length == 0 || start + length > name.length) {
+        return NO;
+    }
+    for (NSUInteger i = start; i < start + length; i++) {
+        const unichar c = [name characterAtIndex:i];
+        if (c < '0' || c > '9') {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+/// "<generation>-<number>.overflow", as BSGBreadcrumbOverflowName() writes.
+static BOOL BSGBreadcrumbIsOverflowName(NSString *name) {
+    NSString *suffix = [@"." stringByAppendingString:BSGBreadcrumbOverflowExtension];
+    if (name.length < 10 + suffix.length || ![name hasSuffix:suffix] || [name characterAtIndex:8] != '-') {
+        return NO;
+    }
+    for (NSUInteger i = 0; i < 8; i++) {
+        const unichar c = [name characterAtIndex:i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            return NO;
+        }
+    }
+    return BSGBreadcrumbNameHasDigits(name, 9, name.length - 9 - suffix.length);
+}
+
+/// "<number>.json", written by earlier versions of the SDK.
+static BOOL BSGBreadcrumbIsLegacyName(NSString *name) {
+    return [name hasSuffix:@".json"] && BSGBreadcrumbNameHasDigits(name, 0, name.length - 5);
+}
+
+/// A partially written file of an earlier version of the SDK, which wrote atomically: ".dat.nosync43c9.RZFc3z".
+static BOOL BSGBreadcrumbIsLegacyTemporaryName(NSString *name) {
+    return [name hasPrefix:@".dat.nosync"];
+}
+
 /// Writes a large breadcrumb's JSON to its own file. Not with NSData, which would also fsync() it (see the crash safety
 /// note above). Returns NO with errno set on error.
 static BOOL BSGBreadcrumbWriteOverflowFile(NSString *path, NSData *data) {
@@ -607,7 +648,7 @@ static __weak BugsnagBreadcrumbs *g_openStore;
     dispatch_async(BSGBreadcrumbOverflowQueue(), ^{
         NSArray<NSString *> *filenames = [[[NSFileManager alloc] init] contentsOfDirectoryAtPath:directory error:nil];
         for (NSString *file in filenames) {
-            if ([file.pathExtension isEqualToString:BSGBreadcrumbOverflowExtension] && ![file hasPrefix:currentPrefix]) {
+            if (BSGBreadcrumbIsOverflowName(file) && ![file hasPrefix:currentPrefix]) {
                 unlink([directory stringByAppendingPathComponent:file].fileSystemRepresentation);
             }
         }
@@ -879,10 +920,8 @@ static __weak BugsnagBreadcrumbs *g_openStore;
 + (void)removeFilesInDirectory:(NSString *)directory legacyFiles:(BOOL)legacyFiles storeFiles:(BOOL)storeFiles {
     NSArray<NSString *> *filenames = [[[NSFileManager alloc] init] contentsOfDirectoryAtPath:directory error:nil];
     for (NSString *file in filenames) {
-        // Partially written legacy files have names like ".dat.nosync43c9.RZFc3z"
-        const BOOL isLegacy = [file hasPrefix:@"."] || [file.pathExtension isEqualToString:@"json"];
-        const BOOL isStore = ([file isEqualToString:BSGBreadcrumbStoreFileName] ||
-                              [file.pathExtension isEqualToString:BSGBreadcrumbOverflowExtension]);
+        const BOOL isLegacy = BSGBreadcrumbIsLegacyName(file) || BSGBreadcrumbIsLegacyTemporaryName(file);
+        const BOOL isStore = [file isEqualToString:BSGBreadcrumbStoreFileName] || BSGBreadcrumbIsOverflowName(file);
         if (!(legacyFiles && isLegacy) && !(storeFiles && isStore)) {
             continue;
         }
@@ -904,8 +943,8 @@ static __weak BugsnagBreadcrumbs *g_openStore;
 
     NSMutableArray<NSString *> *legacyFiles = [NSMutableArray array];
     for (NSString *file in filenames) {
-        // Partially written files and the files of the current store are ignored
-        if (![file hasPrefix:@"."] && [file.pathExtension isEqualToString:@"json"]) {
+        // Only "<number>.json": partially written files, the current store's files and anything else are ignored
+        if (BSGBreadcrumbIsLegacyName(file)) {
             [legacyFiles addObject:file];
         }
     }
