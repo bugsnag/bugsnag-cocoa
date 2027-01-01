@@ -1077,7 +1077,7 @@ static NSData * SlotRecord(NSString *message) {
     // A short pwrite() writes the start of the buffer, which is the slot's number (0). Whatever part of the record
     // lands, the slot is either left as it was or not read; never the old number with new data.
     NSData *record = SlotRecord(@"Replacement");
-    const size_t lengths[] = {0, 8, 9, 12, 16, 17, 40, record.length - 1, record.length};
+    const size_t lengths[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 17, 40, record.length - 1, record.length};
     for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++) {
         BugsnagBreadcrumbs *previousLaunch = [self persistingBreadcrumbsWithMax:100];
         [previousLaunch removeAllBreadcrumbs];
@@ -1093,6 +1093,29 @@ static NSData * SlotRecord(NSString *message) {
         NSArray<NSString *> *expected = lengths[i] ? @[@"Crumb 1", @"Crumb 3"] : @[@"Crumb 1", @"Crumb 2", @"Crumb 3"];
         XCTAssertEqualObjects(messages, expected, @"after writing %zu of %lu bytes", lengths[i],
                               (unsigned long)record.length);
+    }
+}
+
+- (void)testShortWriteThatLeavesANonZeroNumberIsNotRead {
+    // Above 255, a write of fewer than 8 bytes can leave a non-zero number: 1 byte turns 259 (0x103) into 256. That
+    // number is in the same slot, but older than the ring, so the slot is still not read.
+    NSData *record = SlotRecord(@"Replacement");
+    for (size_t length = 0; length <= 8; length++) {
+        BugsnagBreadcrumbs *previousLaunch = [self persistingBreadcrumbsWithMax:3];
+        [previousLaunch removeAllBreadcrumbs];
+        for (int n = 1; n <= 261; n++) {
+            [previousLaunch addBreadcrumb:WithMessage([NSString stringWithFormat:@"Crumb %d", n])];
+        }
+        // Breadcrumb 262 would replace 259 in slot 0
+        if (length) {
+            XCTAssertTrue(WriteToStore(record.bytes, length, SlotOffset(0)));
+        }
+
+        self.crumbs = [self persistingBreadcrumbsWithMax:3];
+        NSArray<NSString *> *messages = [[self.crumbs cachedBreadcrumbs] valueForKey:@"message"];
+        NSArray<NSString *> *expected = (length ? @[@"Crumb 260", @"Crumb 261"]
+                                         : @[@"Crumb 259", @"Crumb 260", @"Crumb 261"]);
+        XCTAssertEqualObjects(messages, expected, @"after writing %zu bytes", length);
     }
 }
 
@@ -1196,8 +1219,13 @@ static NSData * SlotRecord(NSString *message) {
         }
     });
 
-    XCTAssertEqual(dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC)), 0,
-                   @"Writers, reader and handovers did not finish: deadlock?");
+    if (dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC)) != 0) {
+        // Threads that are stuck may hold the store's locks, and cannot be stopped. Teardown and later tests would wait
+        // for them or run alongside them, so the test process is stopped instead: the test is reported as crashed.
+        fprintf(stderr, "testHandoverDuringConcurrentWritesDoesNotDeadlock: writers, reader and handovers did not "
+                "finish within 60 seconds (deadlock?)\n");
+        abort();
+    }
 
     // The last store holds a consistent ring: at most max breadcrumbs, each thread's in the order it left them
     BugsnagBreadcrumbs *last = currentStore();
