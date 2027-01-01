@@ -23,6 +23,7 @@
 #import <fcntl.h>
 #import <stdatomic.h>
 #import <sys/file.h>
+#import <sys/stat.h>
 #import <unistd.h>
 
 //
@@ -212,6 +213,30 @@ static BOOL BSGBreadcrumbWriteOverflowFile(NSString *path, NSData *data) {
     // As the per-breadcrumb JSON files of earlier versions were, so every file in the directory has the backup policy
     [BSGFilesystem applyFileBackupSupportToPath:path];
     return YES;
+}
+
+/// The largest breadcrumb file of an earlier SDK version that is read. Breadcrumbs have no size limit, so this is far
+/// above any realistic one; it only stops something else in the directory being read into memory.
+static const off_t BSGBreadcrumbLegacyFileMaxSize = 16 * 1024 * 1024;
+
+/// Reads a breadcrumb file without following a link at `path`, and only if it is a regular file of exactly
+/// `expectedLength` bytes, or (if `expectedLength` is negative) of at most `maxLength` bytes. Returns nil otherwise.
+static NSData * BSGBreadcrumbReadFile(NSString *path, off_t expectedLength, off_t maxLength) {
+    const int fd = BSGOpenFileWithoutFollowingLinks(path, O_RDONLY);
+    if (fd == -1) {
+        return nil;
+    }
+    NSMutableData *data = nil;
+    struct stat info;
+    if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) &&
+        (expectedLength >= 0 ? info.st_size == expectedLength : info.st_size <= maxLength)) {
+        data = [NSMutableData dataWithLength:(NSUInteger)info.st_size];
+        if (data && !BSGBreadcrumbStoreRead(fd, data.mutableBytes, data.length, 0)) {
+            data = nil;
+        }
+    }
+    close(fd);
+    return data;
 }
 
 typedef NS_ENUM(NSInteger, BSGBreadcrumbStoreState) {
@@ -729,10 +754,10 @@ static __weak BugsnagBreadcrumbs *g_openStore;
         @autoreleasepool {
             NSData *data = nil;
             if (slots[slot].flags == BSGBreadcrumbSlotOverflow) {
-                data = [NSData dataWithContentsOfFile:[self overflowPathForGeneration:header.generation number:number]];
-                if (data.length != slots[slot].length) {
+                data = BSGBreadcrumbReadFile([self overflowPathForGeneration:header.generation number:number],
+                                             (off_t)slots[slot].length, 0);
+                if (!data) {
                     bsg_log_debug(@"Persisted breadcrumb %llu is missing or incomplete", (unsigned long long)number);
-                    data = nil;
                 }
             } else {
                 NSMutableData *buffer = [NSMutableData dataWithLength:slots[slot].length];
@@ -769,12 +794,16 @@ static __weak BugsnagBreadcrumbs *g_openStore;
     }
 
     // Each record is released once parsed, so that the JSON of all of them and all their breadcrumbs are not held at
-    // the same time (large breadcrumbs can each be megabytes)
+    // the same time (large breadcrumbs can each be megabytes). The records are reversed so that the oldest, which is
+    // parsed first, can be removed from the end.
+    for (NSUInteger i = 0, j = records.count; i + 1 < j; i++, j--) {
+        [records exchangeObjectAtIndex:i withObjectAtIndex:j - 1];
+    }
     NSMutableArray<BugsnagBreadcrumb *> *breadcrumbs = [NSMutableArray arrayWithCapacity:records.count];
-    for (NSUInteger i = 0; i < records.count; i++) {
+    while (records.count) {
         @autoreleasepool {
-            NSData *data = records[i];
-            records[i] = (id)[NSNull null];
+            NSData *data = records.lastObject;
+            [records removeLastObject];
             NSError *error = nil;
             NSDictionary *JSONObject = BSGJSONDictionaryFromData(data, 0, &error);
             if (!JSONObject) {
@@ -893,11 +922,10 @@ static __weak BugsnagBreadcrumbs *g_openStore;
     NSMutableArray<NSData *> *contents = [NSMutableArray arrayWithCapacity:legacyFiles.count];
     for (NSString *file in legacyFiles) {
         @autoreleasepool {
-            NSError *error = nil;
             NSString *path = [self.breadcrumbsPath stringByAppendingPathComponent:file];
-            NSData *data = [NSData dataWithContentsOfFile:path options:0 error:&error];
+            NSData *data = BSGBreadcrumbReadFile(path, -1, BSGBreadcrumbLegacyFileMaxSize);
             if (!data) {
-                bsg_log_err(@"Unable to read breadcrumb: %@", error);
+                bsg_log_err(@"Unable to read breadcrumb file %@ (not a regular file, too large or unreadable)", file);
                 continue;
             }
             [contents addObject:data];

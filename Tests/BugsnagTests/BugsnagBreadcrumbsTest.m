@@ -1425,6 +1425,92 @@ static NSData * SlotRecord(NSString *message) {
                           @[@"breadcrumbs.bin"]);
 }
 
+/// A file outside the breadcrumbs directory, removed after the test, for links to point to.
+- (NSString *)outsideFileWithData:(NSData *)data {
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                      [NSString stringWithFormat:@"bsg-breadcrumb-link-target-%@", [NSUUID UUID].UUIDString]];
+    XCTAssertTrue([data writeToFile:path atomically:NO]);
+    [self addTeardownBlock:^{
+        [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+    }];
+    return path;
+}
+
+- (void)testOverflowFileIsReadOnlyIfItIsWhatItsSlotSays {
+    self.crumbs = [self persistingBreadcrumbsWithMax:10];
+    [self.crumbs removeAllBreadcrumbs];
+    for (int n = 1; n <= 4; n++) {
+        [self.crumbs addBreadcrumb:WithBlock(^(BugsnagBreadcrumb *crumb) {
+            crumb.message = [NSString stringWithFormat:@"Large %d", n];
+            crumb.metadata = @{@"padding": Padding(6000)};
+        })];
+    }
+    XCTAssertEqual([self.crumbs cachedBreadcrumbs].count, 4); // Also completes the overflow files
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    NSString * (^ overflowPath)(int) = ^(int number) {
+        return [BreadcrumbsDirectory() stringByAppendingPathComponent:
+                [NSString stringWithFormat:@"%08x-%d.overflow", self.crumbs.generation, number]];
+    };
+
+    // 2: a link, to a file with the right contents
+    NSString *target = [self outsideFileWithData:[NSData dataWithContentsOfFile:overflowPath(2)]];
+    XCTAssertTrue([fileManager removeItemAtPath:overflowPath(2) error:nil]);
+    XCTAssertTrue([fileManager createSymbolicLinkAtPath:overflowPath(2) withDestinationPath:target error:nil]);
+    // 3: one byte longer than its slot says
+    NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:overflowPath(3)];
+    [handle seekToEndOfFile];
+    [handle writeData:[@" " dataUsingEncoding:NSUTF8StringEncoding]];
+    [handle closeFile];
+    // 4: not a regular file
+    NSString *directoryPath = overflowPath(4);
+    XCTAssertTrue([fileManager removeItemAtPath:directoryPath error:nil]);
+    XCTAssertTrue([fileManager createDirectoryAtPath:directoryPath withIntermediateDirectories:NO attributes:nil
+                                               error:nil]);
+    [self addTeardownBlock:^{
+        [fileManager removeItemAtPath:directoryPath error:nil];
+    }];
+
+    BugsnagBreadcrumbs *nextLaunch = [self persistingBreadcrumbsWithMax:10];
+    XCTAssertEqualObjects([[nextLaunch cachedBreadcrumbs] valueForKey:@"message"], @[@"Large 1"]);
+    self.crumbs = nextLaunch;
+}
+
+- (void)testLegacyFileIsReadOnlyIfRegularAndNotTooLarge {
+    BugsnagBreadcrumbs *previousLaunch = [self persistingBreadcrumbsWithMax:100];
+    [previousLaunch removeAllBreadcrumbs];
+    awaitBreadcrumbSync(previousLaunch);
+
+    NSString *directory = BreadcrumbsDirectory();
+    NSData * (^ json)(BugsnagBreadcrumb *) = ^(BugsnagBreadcrumb *crumb) {
+        return [NSJSONSerialization dataWithJSONObject:[crumb objectValue] options:0 error:nil];
+    };
+    XCTAssertTrue([json(WithMessage(@"Legacy 0")) writeToFile:[directory stringByAppendingPathComponent:@"0.json"]
+                                                   atomically:NO]);
+    // 1: a link, to a valid breadcrumb outside the directory
+    NSString *target = [self outsideFileWithData:json(WithMessage(@"Legacy 1"))];
+    XCTAssertTrue([[NSFileManager defaultManager] createSymbolicLinkAtPath:[directory stringByAppendingPathComponent:@"1.json"]
+                                                      withDestinationPath:target error:nil]);
+    // 2: a valid breadcrumb over 16 MB
+    NSData *tooLarge = json(WithBlock(^(BugsnagBreadcrumb *crumb) {
+        crumb.message = @"Legacy 2";
+        crumb.metadata = @{@"padding": Padding(16 * 1024 * 1024)};
+    }));
+    XCTAssertGreaterThan(tooLarge.length, 16 * 1024 * 1024);
+    XCTAssertTrue([tooLarge writeToFile:[directory stringByAppendingPathComponent:@"2.json"] atomically:NO]);
+    XCTAssertTrue([json(WithMessage(@"Legacy 3")) writeToFile:[directory stringByAppendingPathComponent:@"3.json"]
+                                                   atomically:NO]);
+
+    self.crumbs = [self persistingBreadcrumbsWithMax:100];
+    XCTAssertEqualObjects([[self.crumbs cachedBreadcrumbs] valueForKey:@"message"], (@[@"Legacy 0", @"Legacy 3"]));
+
+    // Cleanup removes the link, not the file it points to
+    [self.crumbs removeAllBreadcrumbs];
+    awaitBreadcrumbSync(self.crumbs);
+    XCTAssertEqualObjects([[NSFileManager defaultManager] contentsOfDirectoryAtPath:directory error:nil],
+                          @[@"breadcrumbs.bin"]);
+    XCTAssertTrue([[NSFileManager defaultManager] fileExistsAtPath:target]);
+}
+
 - (void)testShouldNotCacheBreadcrumbsIfOOMsAndThermalKillsAreNotSupported {
     BugsnagConfiguration *config = [[BugsnagConfiguration alloc] initWithApiKey:DUMMY_APIKEY_32CHAR_1];
     config.enabledErrorTypes.thermalKills = NO;
