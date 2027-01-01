@@ -1005,6 +1005,47 @@ static off_t SlotOffset(int slot) {
     XCTAssertEqualObjects(messages, @[@"Other client"]);
 }
 
+- (void)testCleanupKeepsAStoreLockedByAnotherProcess {
+    @autoreleasepool {
+        BugsnagBreadcrumbs *otherProcess = [self persistingBreadcrumbsWithMax:10];
+        [otherProcess removeAllBreadcrumbs];
+        [otherProcess addBreadcrumb:WithMessage(@"Other process")];
+        [otherProcess addBreadcrumb:WithBlock(^(BugsnagBreadcrumb *crumb) {
+            crumb.message = @"Other process, large";
+            crumb.metadata = @{@"padding": Padding(6000)};
+        })];
+        XCTAssertEqual([otherProcess cachedBreadcrumbs].count, 2); // Also completes the overflow file
+        awaitBreadcrumbSync(otherProcess);
+    }
+    // No store in this process has the file open now
+
+    // Another process's lock, simulated with another open file description
+    const int fd = open(StorePath().fileSystemRepresentation, O_RDONLY);
+    XCTAssertNotEqual(fd, -1);
+    XCTAssertEqual(flock(fd, LOCK_EX | LOCK_NB), 0);
+    NSData *storeBefore = [NSData dataWithContentsOfFile:StorePath()];
+    NSArray<NSString *> *overflowBefore = OverflowFiles();
+    XCTAssertEqual(overflowBefore.count, 1);
+
+    // A store that does not persist never opens the file, so only the cleanup can see that it is in use
+    BugsnagConfiguration *config = [[BugsnagConfiguration alloc] initWithApiKey:DUMMY_APIKEY_32CHAR_1];
+    config.enabledErrorTypes.ooms = NO;
+    config.enabledErrorTypes.thermalKills = NO;
+    BugsnagBreadcrumbs *notPersisting = [[BugsnagBreadcrumbs alloc] initWithConfiguration:config];
+    [notPersisting removeAllBreadcrumbs];
+    awaitBreadcrumbSync(notPersisting);
+    XCTAssertEqualObjects([NSData dataWithContentsOfFile:StorePath()], storeBefore);
+    XCTAssertEqualObjects(OverflowFiles(), overflowBefore);
+
+    // Once no process holds it, the same cleanup removes it
+    close(fd);
+    [notPersisting removeAllBreadcrumbs];
+    awaitBreadcrumbSync(notPersisting);
+    XCTAssertFalse([[NSFileManager defaultManager] fileExistsAtPath:StorePath()]);
+    XCTAssertEqual(OverflowFiles().count, 0);
+    self.crumbs = [self persistingBreadcrumbsWithMax:100];
+}
+
 - (void)testUnavailableStoreFallsBackToMemory {
     self.crumbs = nil;
     [[NSFileManager defaultManager] removeItemAtPath:StorePath() error:nil];
@@ -1027,8 +1068,15 @@ static off_t SlotOffset(int slot) {
     // Holds the shared file system queue, so that a cleanup queued below runs only after the newer store has opened
     dispatch_semaphore_t gate = dispatch_semaphore_create(0);
     dispatch_async(BSGGetFileSystemQueue(), ^{
-        dispatch_semaphore_wait(gate, DISPATCH_TIME_FOREVER);
+        // Limited, so that the queue is freed even if this test stops before releasing it
+        dispatch_semaphore_wait(gate, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
     });
+    __block BOOL released = NO;
+    [self addTeardownBlock:^{
+        if (!released) {
+            dispatch_semaphore_signal(gate);
+        }
+    }];
 
     // A store that does not persist queues the deletion of breadcrumbs.bin, which is not in use elsewhere
     BugsnagConfiguration *config = [[BugsnagConfiguration alloc] initWithApiKey:DUMMY_APIKEY_32CHAR_1];
@@ -1042,6 +1090,7 @@ static off_t SlotOffset(int slot) {
     [self.crumbs removeAllBreadcrumbs];
     [self.crumbs addBreadcrumb:WithMessage(@"Persisted after the cleanup was queued")];
 
+    released = YES;
     dispatch_semaphore_signal(gate);
     awaitBreadcrumbSync(self.crumbs);
 

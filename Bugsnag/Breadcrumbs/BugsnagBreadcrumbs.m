@@ -258,6 +258,7 @@ typedef NS_ENUM(NSInteger, BSGBreadcrumbStoreState) {
 @end
 
 // The store that holds breadcrumbs.bin in this process; guarded by @synchronized ([BugsnagBreadcrumbs class]).
+// A process has one breadcrumbs directory ([BSGFileLocations current] is created once), so this is its store.
 static __weak BugsnagBreadcrumbs *g_openStore;
 
 #pragma mark -
@@ -792,25 +793,41 @@ static __weak BugsnagBreadcrumbs *g_openStore;
 
 /// Deletes the files written by earlier versions of the SDK and, if `includingStore`, the store and its overflow files.
 + (void)removeFilesInDirectory:(NSString *)directory includingStore:(BOOL)includingStore {
+    [self removeFilesInDirectory:directory legacyFiles:YES storeFiles:NO];
     if (!includingStore) {
-        [self removeFilesInDirectory:directory includingStoreFiles:NO];
         return;
     }
-    // This runs later than it was asked for, so a newer store in this process may have opened breadcrumbs.bin
-    // meanwhile: its files are kept. The lock stops a store opening the file while it is being deleted.
+    // This runs later than it was asked for, so a store may have opened breadcrumbs.bin meanwhile: its files are kept.
+    // The class lock stops a store in this process opening the file while it is being deleted.
     @synchronized ([BugsnagBreadcrumbs class]) {
-        [self removeFilesInDirectory:directory includingStoreFiles:g_openStore == nil];
+        if (g_openStore) {
+            return;
+        }
+        // A store in another process holds the file's lock (see -openStore). The lock is taken here too, so that no
+        // store can start using the file while it is being deleted.
+        NSString *storePath = [directory stringByAppendingPathComponent:BSGBreadcrumbStoreFileName];
+        const int fd = BSGOpenFileWithoutFollowingLinks(storePath, O_RDONLY);
+        if (fd != -1 && flock(fd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK) {
+            bsg_log_debug(@"Not removing %@ because another Bugsnag client is using it", BSGBreadcrumbStoreFileName);
+            close(fd);
+            return;
+        }
+        // Otherwise (no file, or a volume without locks, where stores do not lock it either) the files are removed
+        [self removeFilesInDirectory:directory legacyFiles:NO storeFiles:YES];
+        if (fd != -1) {
+            close(fd);
+        }
     }
 }
 
-+ (void)removeFilesInDirectory:(NSString *)directory includingStoreFiles:(BOOL)includingStore {
++ (void)removeFilesInDirectory:(NSString *)directory legacyFiles:(BOOL)legacyFiles storeFiles:(BOOL)storeFiles {
     NSArray<NSString *> *filenames = [[[NSFileManager alloc] init] contentsOfDirectoryAtPath:directory error:nil];
     for (NSString *file in filenames) {
         // Partially written legacy files have names like ".dat.nosync43c9.RZFc3z"
         const BOOL isLegacy = [file hasPrefix:@"."] || [file.pathExtension isEqualToString:@"json"];
         const BOOL isStore = ([file isEqualToString:BSGBreadcrumbStoreFileName] ||
                               [file.pathExtension isEqualToString:BSGBreadcrumbOverflowExtension]);
-        if (!isLegacy && !(includingStore && isStore)) {
+        if (!(legacyFiles && isLegacy) && !(storeFiles && isStore)) {
             continue;
         }
         NSString *path = [directory stringByAppendingPathComponent:file];
