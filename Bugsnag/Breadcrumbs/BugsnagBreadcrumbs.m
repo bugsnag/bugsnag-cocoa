@@ -792,6 +792,18 @@ static __weak BugsnagBreadcrumbs *g_openStore;
 
 /// Deletes the files written by earlier versions of the SDK and, if `includingStore`, the store and its overflow files.
 + (void)removeFilesInDirectory:(NSString *)directory includingStore:(BOOL)includingStore {
+    if (!includingStore) {
+        [self removeFilesInDirectory:directory includingStoreFiles:NO];
+        return;
+    }
+    // This runs later than it was asked for, so a newer store in this process may have opened breadcrumbs.bin
+    // meanwhile: its files are kept. The lock stops a store opening the file while it is being deleted.
+    @synchronized ([BugsnagBreadcrumbs class]) {
+        [self removeFilesInDirectory:directory includingStoreFiles:g_openStore == nil];
+    }
+}
+
++ (void)removeFilesInDirectory:(NSString *)directory includingStoreFiles:(BOOL)includingStore {
     NSArray<NSString *> *filenames = [[[NSFileManager alloc] init] contentsOfDirectoryAtPath:directory error:nil];
     for (NSString *file in filenames) {
         // Partially written legacy files have names like ".dat.nosync43c9.RZFc3z"

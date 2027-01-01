@@ -1023,6 +1023,35 @@ static off_t SlotOffset(int slot) {
     self.crumbs = [self persistingBreadcrumbsWithMax:100];
 }
 
+- (void)testLateCleanupDoesNotDeleteANewerStoresFile {
+    // Holds the shared file system queue, so that a cleanup queued below runs only after the newer store has opened
+    dispatch_semaphore_t gate = dispatch_semaphore_create(0);
+    dispatch_async(BSGGetFileSystemQueue(), ^{
+        dispatch_semaphore_wait(gate, DISPATCH_TIME_FOREVER);
+    });
+
+    // A store that does not persist queues the deletion of breadcrumbs.bin, which is not in use elsewhere
+    BugsnagConfiguration *config = [[BugsnagConfiguration alloc] initWithApiKey:DUMMY_APIKEY_32CHAR_1];
+    config.enabledErrorTypes.ooms = NO;
+    config.enabledErrorTypes.thermalKills = NO;
+    BugsnagBreadcrumbs *notPersisting = [[BugsnagBreadcrumbs alloc] initWithConfiguration:config];
+    [notPersisting removeAllBreadcrumbs];
+
+    // A newer store opens the file and persists a breadcrumb before that deletion runs
+    self.crumbs = [self persistingBreadcrumbsWithMax:10];
+    [self.crumbs removeAllBreadcrumbs];
+    [self.crumbs addBreadcrumb:WithMessage(@"Persisted after the cleanup was queued")];
+
+    dispatch_semaphore_signal(gate);
+    awaitBreadcrumbSync(self.crumbs);
+
+    XCTAssertTrue([[NSFileManager defaultManager] fileExistsAtPath:StorePath()]);
+    BugsnagBreadcrumbs *nextLaunch = [self persistingBreadcrumbsWithMax:10];
+    XCTAssertEqualObjects([[nextLaunch cachedBreadcrumbs] valueForKey:@"message"],
+                          @[@"Persisted after the cleanup was queued"]);
+    self.crumbs = nextLaunch;
+}
+
 #pragma mark - Write failures and concurrency
 
 /// Runs `block` while the store's descriptor refers to breadcrumbs.bin opened read-only, so that every pwrite() fails
