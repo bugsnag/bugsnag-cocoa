@@ -792,12 +792,27 @@ static __weak BugsnagBreadcrumbs *g_openStore;
     self.lastWriteFailed = !success;
 }
 
-/// The JSON of the breadcrumbs in the store, oldest first, or nil if the store is not open or has never been
-/// initialised (no launch with this version of the SDK has reset it). Must be called under the store's lock (self).
+/// Whether breadcrumbs.bin has a valid header: some launch with this version of the SDK has initialised it.
+/// For a store that could not open the file for writing (e.g. another process has it locked).
+- (BOOL)storeFileIsInitialised {
+    const int fd = BSGOpenFileWithoutFollowingLinks([self storePath], O_RDONLY);
+    if (fd == -1) {
+        return NO;
+    }
+    struct bsg_breadcrumb_store_header header;
+    const BOOL initialised = BSGBreadcrumbStoreReadHeader(fd, &header);
+    close(fd);
+    return initialised;
+}
+
+/// The JSON of the breadcrumbs in the store, oldest first, or nil if breadcrumbs.bin has never been initialised (no
+/// launch with this version of the SDK has reset it). Must be called under the store's lock (self).
 /// Each record is referred to only by the array, so that -cachedBreadcrumbs can release it once it has been parsed.
 - (nullable NSMutableArray<NSData *> *)storedRecords {
     if (self.storeState != BSGBreadcrumbStoreStateOpen) {
-        return nil;
+        // Its breadcrumbs cannot be read (another process may be writing them), but if it has been initialised any
+        // legacy files are older than it, so none are read
+        return [self storeFileIsInitialised] ? [NSMutableArray array] : nil;
     }
     const int fd = self.fd;
     struct bsg_breadcrumb_store_header header;

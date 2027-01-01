@@ -1067,6 +1067,43 @@ static off_t SlotOffset(int slot) {
     self.crumbs = [self persistingBreadcrumbsWithMax:100];
 }
 
+- (void)testStoreLockedByAnotherProcessReadsLegacyFilesOnlyIfNotInitialised {
+    @autoreleasepool {
+        BugsnagBreadcrumbs *otherProcess = [self persistingBreadcrumbsWithMax:10];
+        [otherProcess removeAllBreadcrumbs];
+        [otherProcess addBreadcrumb:WithMessage(@"Other process")];
+        awaitBreadcrumbSync(otherProcess);
+    }
+    // No store in this process has the file open now
+    NSString *legacyFile = [BreadcrumbsDirectory() stringByAppendingPathComponent:@"0.json"];
+    NSData *legacy = [NSJSONSerialization dataWithJSONObject:[WithMessage(@"Legacy") objectValue] options:0 error:nil];
+    XCTAssertTrue([legacy writeToFile:legacyFile atomically:NO]);
+
+    // Another process's lock, simulated with another open file description
+    int fd = open(StorePath().fileSystemRepresentation, O_RDONLY);
+    XCTAssertNotEqual(fd, -1);
+    XCTAssertEqual(flock(fd, LOCK_EX | LOCK_NB), 0);
+    @autoreleasepool {
+        // Initialised, so the legacy file is older than it; the other process's breadcrumbs are not this launch's
+        BugsnagBreadcrumbs *store = [self persistingBreadcrumbsWithMax:10];
+        XCTAssertEqualObjects([store cachedBreadcrumbs], @[]);
+    }
+    close(fd);
+
+    // An empty breadcrumbs.bin, as another process would have just after creating it: not initialised
+    XCTAssertTrue(RemoveStoreAsBeforeUpgrade());
+    XCTAssertTrue([[NSData data] writeToFile:StorePath() atomically:NO]);
+    fd = open(StorePath().fileSystemRepresentation, O_RDONLY);
+    XCTAssertNotEqual(fd, -1);
+    XCTAssertEqual(flock(fd, LOCK_EX | LOCK_NB), 0);
+    @autoreleasepool {
+        BugsnagBreadcrumbs *store = [self persistingBreadcrumbsWithMax:10];
+        XCTAssertEqualObjects([[store cachedBreadcrumbs] valueForKey:@"message"], @[@"Legacy"]);
+    }
+    close(fd);
+    self.crumbs = [self persistingBreadcrumbsWithMax:100];
+}
+
 - (void)testCleanupKeepsAStoreItCannotCheck {
     @autoreleasepool {
         BugsnagBreadcrumbs *earlierStore = [self persistingBreadcrumbsWithMax:10];
