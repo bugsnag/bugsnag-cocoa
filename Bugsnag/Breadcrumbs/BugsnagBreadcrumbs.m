@@ -804,15 +804,29 @@ static __weak BugsnagBreadcrumbs *g_openStore;
             return;
         }
         // A store in another process holds the file's lock (see -openStore). The lock is taken here too, so that no
-        // store can start using the file while it is being deleted.
+        // store can start using the file while it is being deleted. The files are kept unless that is known to be safe.
         NSString *storePath = [directory stringByAppendingPathComponent:BSGBreadcrumbStoreFileName];
         const int fd = BSGOpenFileWithoutFollowingLinks(storePath, O_RDONLY);
-        if (fd != -1 && flock(fd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK) {
-            bsg_log_debug(@"Not removing %@ because another Bugsnag client is using it", BSGBreadcrumbStoreFileName);
-            close(fd);
+        if (fd == -1 && errno != ENOENT && errno != ELOOP) {
+            // Without breadcrumbs.bin, no store can be using overflow files, and no store uses a link in its place
+            // (stores do not follow links). Otherwise its lock cannot be checked.
+            bsg_log_warn(@"Not removing %@: could not open it (%d)", BSGBreadcrumbStoreFileName, errno);
             return;
         }
-        // Otherwise (no file, or a volume without locks, where stores do not lock it either) the files are removed
+        if (fd != -1 && flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            const int error = errno;
+            // A volume without locks is used without one by stores too (see -openStore), so the files are removed
+            if (error != ENOTSUP && error != EOPNOTSUPP) {
+                if (error == EWOULDBLOCK) {
+                    bsg_log_debug(@"Not removing %@ because another Bugsnag client is using it",
+                                  BSGBreadcrumbStoreFileName);
+                } else {
+                    bsg_log_warn(@"Not removing %@: could not lock it (%d)", BSGBreadcrumbStoreFileName, error);
+                }
+                close(fd);
+                return;
+            }
+        }
         [self removeFilesInDirectory:directory legacyFiles:NO storeFiles:YES];
         if (fd != -1) {
             close(fd);

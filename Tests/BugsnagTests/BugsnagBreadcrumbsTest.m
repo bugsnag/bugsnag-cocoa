@@ -10,6 +10,7 @@
 
 #import <fcntl.h>
 #import <sys/file.h>
+#import <sys/stat.h>
 #import <unistd.h>
 
 #import "BSGFileLocations.h"
@@ -1043,6 +1044,36 @@ static off_t SlotOffset(int slot) {
     awaitBreadcrumbSync(notPersisting);
     XCTAssertFalse([[NSFileManager defaultManager] fileExistsAtPath:StorePath()]);
     XCTAssertEqual(OverflowFiles().count, 0);
+    self.crumbs = [self persistingBreadcrumbsWithMax:100];
+}
+
+- (void)testCleanupKeepsAStoreItCannotCheck {
+    @autoreleasepool {
+        BugsnagBreadcrumbs *earlierStore = [self persistingBreadcrumbsWithMax:10];
+        [earlierStore removeAllBreadcrumbs];
+        [earlierStore addBreadcrumb:WithMessage(@"Earlier store")];
+        awaitBreadcrumbSync(earlierStore);
+    }
+    // Opening it to take its lock fails (EACCES), although deleting it would not: whether it is in use is unknown
+    NSString *storePath = StorePath();
+    XCTAssertEqual(chmod(storePath.fileSystemRepresentation, 0), 0);
+    [self addTeardownBlock:^{
+        chmod(storePath.fileSystemRepresentation, 0600);
+    }];
+
+    BugsnagConfiguration *config = [[BugsnagConfiguration alloc] initWithApiKey:DUMMY_APIKEY_32CHAR_1];
+    config.enabledErrorTypes.ooms = NO;
+    config.enabledErrorTypes.thermalKills = NO;
+    BugsnagBreadcrumbs *notPersisting = [[BugsnagBreadcrumbs alloc] initWithConfiguration:config];
+    [notPersisting removeAllBreadcrumbs];
+    awaitBreadcrumbSync(notPersisting);
+    XCTAssertTrue([[NSFileManager defaultManager] fileExistsAtPath:storePath]);
+
+    // Once it can be checked, the same cleanup removes it
+    XCTAssertEqual(chmod(storePath.fileSystemRepresentation, 0600), 0);
+    [notPersisting removeAllBreadcrumbs];
+    awaitBreadcrumbSync(notPersisting);
+    XCTAssertFalse([[NSFileManager defaultManager] fileExistsAtPath:storePath]);
     self.crumbs = [self persistingBreadcrumbsWithMax:100];
 }
 
