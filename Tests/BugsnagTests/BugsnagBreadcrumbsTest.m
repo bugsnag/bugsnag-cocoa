@@ -1140,6 +1140,37 @@ static off_t SlotOffset(int slot) {
     self.crumbs = [self persistingBreadcrumbsWithMax:100];
 }
 
+- (void)testUnreadableStoreDoesNotFallBackToLegacyFiles {
+    @autoreleasepool {
+        BugsnagBreadcrumbs *previousLaunch = [self persistingBreadcrumbsWithMax:10];
+        [previousLaunch removeAllBreadcrumbs];
+        awaitBreadcrumbSync(previousLaunch);
+    }
+    // No store in this process has the file open now. A legacy file from an even earlier launch:
+    NSData *legacy = [NSJSONSerialization dataWithJSONObject:[WithMessage(@"Legacy") objectValue] options:0 error:nil];
+    XCTAssertTrue([legacy writeToFile:[BreadcrumbsDirectory() stringByAppendingPathComponent:@"0.json"] atomically:NO]);
+
+    // breadcrumbs.bin cannot be opened (EACCES), so whether it was initialised is unknown
+    NSString *storePath = StorePath();
+    XCTAssertEqual(chmod(storePath.fileSystemRepresentation, 0), 0);
+    [self addTeardownBlock:^{
+        chmod(storePath.fileSystemRepresentation, 0600);
+    }];
+    const int probe = open(storePath.fileSystemRepresentation, O_RDONLY);
+    if (probe != -1) {
+        close(probe);
+        XCTSkip(@"Permissions do not stop this process opening the file (e.g. it runs as root)");
+    }
+    XCTAssertEqual(errno, EACCES);
+
+    @autoreleasepool {
+        BugsnagBreadcrumbs *store = [self persistingBreadcrumbsWithMax:10];
+        XCTAssertEqualObjects([store cachedBreadcrumbs], @[]);
+    }
+    XCTAssertEqual(chmod(storePath.fileSystemRepresentation, 0600), 0);
+    self.crumbs = [self persistingBreadcrumbsWithMax:100];
+}
+
 - (void)testUnavailableStoreFallsBackToMemory {
     self.crumbs = nil;
     [[NSFileManager defaultManager] removeItemAtPath:StorePath() error:nil];

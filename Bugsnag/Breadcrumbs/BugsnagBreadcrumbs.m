@@ -792,12 +792,13 @@ static __weak BugsnagBreadcrumbs *g_openStore;
     self.lastWriteFailed = !success;
 }
 
-/// Whether breadcrumbs.bin has a valid header: some launch with this version of the SDK has initialised it.
-/// For a store that could not open the file for writing (e.g. another process has it locked).
-- (BOOL)storeFileIsInitialised {
+/// Whether breadcrumbs.bin may have been initialised by a launch with this version of the SDK: YES unless it does not
+/// exist or has no valid header. (If it cannot be checked, legacy files might be older than it, so it is assumed to
+/// have been.) For a store that could not open the file for writing (e.g. another process has it locked).
+- (BOOL)storeFileMayBeInitialised {
     const int fd = BSGOpenFileWithoutFollowingLinks([self storePath], O_RDONLY);
     if (fd == -1) {
-        return NO;
+        return errno != ENOENT;
     }
     struct bsg_breadcrumb_store_header header;
     const BOOL initialised = BSGBreadcrumbStoreReadHeader(fd, &header);
@@ -812,7 +813,7 @@ static __weak BugsnagBreadcrumbs *g_openStore;
     if (self.storeState != BSGBreadcrumbStoreStateOpen) {
         // Its breadcrumbs cannot be read (another process may be writing them), but if it has been initialised any
         // legacy files are older than it, so none are read
-        return [self storeFileIsInitialised] ? [NSMutableArray array] : nil;
+        return [self storeFileMayBeInitialised] ? [NSMutableArray array] : nil;
     }
     const int fd = self.fd;
     struct bsg_breadcrumb_store_header header;
