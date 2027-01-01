@@ -620,6 +620,12 @@ static NSString * StorePath(void) {
     return [BreadcrumbsDirectory() stringByAppendingPathComponent:@"breadcrumbs.bin"];
 }
 
+/// Leaves the directory as an earlier version of the SDK would: with no breadcrumbs.bin. (Its legacy files are read
+/// only then; see -testInitialisedEmptyStoreIsNotReplacedByLeftoverLegacyFiles.)
+static BOOL RemoveStoreAsBeforeUpgrade(void) {
+    return unlink(StorePath().fileSystemRepresentation) == 0;
+}
+
 /// The overflow files in the directory. Call -cachedBreadcrumbs first, which waits for those being written.
 static NSArray<NSString *> * OverflowFiles(void) {
     NSArray *files = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:BreadcrumbsDirectory() error:nil];
@@ -829,6 +835,7 @@ static off_t SlotOffset(int slot) {
     BugsnagBreadcrumbs *previousLaunch = [self persistingBreadcrumbsWithMax:100];
     [previousLaunch removeAllBreadcrumbs];
     awaitBreadcrumbSync(previousLaunch);
+    XCTAssertTrue(RemoveStoreAsBeforeUpgrade());
 
     NSString *directory = BreadcrumbsDirectory();
     for (int i = 0; i < 3; i++) {
@@ -863,6 +870,19 @@ static off_t SlotOffset(int slot) {
     self.crumbs = [self persistingBreadcrumbsWithMax:100];
     NSArray<NSString *> *messages = [[self.crumbs cachedBreadcrumbs] valueForKey:@"message"];
     XCTAssertEqualObjects(messages, @[@"From store"]);
+}
+
+- (void)testInitialisedEmptyStoreIsNotReplacedByLeftoverLegacyFiles {
+    BugsnagBreadcrumbs *previousLaunch = [self persistingBreadcrumbsWithMax:100];
+    [previousLaunch removeAllBreadcrumbs];
+    awaitBreadcrumbSync(previousLaunch);
+    // A legacy file from an even earlier launch, which the previous launch was killed before deleting; it added no
+    // breadcrumbs of its own
+    NSData *data = [NSJSONSerialization dataWithJSONObject:[WithMessage(@"Legacy") objectValue] options:0 error:nil];
+    XCTAssertTrue([data writeToFile:[BreadcrumbsDirectory() stringByAppendingPathComponent:@"0.json"] atomically:NO]);
+
+    self.crumbs = [self persistingBreadcrumbsWithMax:100];
+    XCTAssertEqualObjects([self.crumbs cachedBreadcrumbs], @[]);
 }
 
 - (void)testPersistentBufferMatchesMemoryUnderRandomSizes {
@@ -1400,6 +1420,7 @@ static NSData * SlotRecord(NSString *message) {
     BugsnagBreadcrumbs *previousLaunch = [self persistingBreadcrumbsWithMax:100];
     [previousLaunch removeAllBreadcrumbs];
     awaitBreadcrumbSync(previousLaunch);
+    XCTAssertTrue(RemoveStoreAsBeforeUpgrade());
 
     NSString *directory = BreadcrumbsDirectory();
     NSData *valid0 = [NSJSONSerialization dataWithJSONObject:[WithMessage(@"Legacy 0") objectValue] options:0 error:nil];
@@ -1479,6 +1500,7 @@ static NSData * SlotRecord(NSString *message) {
     BugsnagBreadcrumbs *previousLaunch = [self persistingBreadcrumbsWithMax:100];
     [previousLaunch removeAllBreadcrumbs];
     awaitBreadcrumbSync(previousLaunch);
+    XCTAssertTrue(RemoveStoreAsBeforeUpgrade());
 
     NSString *directory = BreadcrumbsDirectory();
     NSData * (^ json)(BugsnagBreadcrumb *) = ^(BugsnagBreadcrumb *crumb) {
@@ -1515,6 +1537,7 @@ static NSData * SlotRecord(NSString *message) {
     BugsnagBreadcrumbs *previousLaunch = [self persistingBreadcrumbsWithMax:100];
     [previousLaunch removeAllBreadcrumbs];
     awaitBreadcrumbSync(previousLaunch);
+    XCTAssertTrue(RemoveStoreAsBeforeUpgrade());
 
     NSString *directory = BreadcrumbsDirectory();
     NSData * (^ json)(NSString *) = ^(NSString *message) {
@@ -1523,6 +1546,7 @@ static NSData * SlotRecord(NSString *message) {
     NSDictionary<NSString *, NSData *> *sdkFiles = @{
         @"5.json": json(@"Legacy 5"),
         @".dat.nosync43c9.RZFc3z": [NSData data],
+        @"5.json.sb-ae4f5909-uk5Fse": [NSData data],
         @"0000abcd-3.overflow": [NSData data], // another generation's
     };
     NSDictionary<NSString *, NSData *> *otherFiles = @{
@@ -1531,6 +1555,15 @@ static NSData * SlotRecord(NSString *message) {
         @"12a.json": json(@"Not a breadcrumb file either"),
         @".json": [NSData data],
         @".hidden": [NSData data],
+        @".dat.nosync43c9": [NSData data],
+        @".dat.nosync43g9.RZFc3z": [NSData data],
+        @".dat.nosync43c9.RZFc3z1": [NSData data],
+        @"x.json.sb-ae4f5909-uk5Fse": [NSData data],
+        @".json.sb-ae4f5909-uk5Fse": [NSData data],
+        @"6.json.sb-AE4F5909-uk5Fse": [NSData data], // (Differs from an SDK name by more than case, which
+        @"7.json.sb-ae4g5909-uk5Fse": [NSData data], //  a case-insensitive volume would ignore)
+        @"5.json.sb-ae4f5909-uk5F": [NSData data],
+        @"5.json.sb-ae4f5909-uk5F_e": [NSData data],
         @"abc.overflow": [NSData data],
         @"0000abcg-1.overflow": [NSData data],
         @"0000ABCD-1.overflow": [NSData data],

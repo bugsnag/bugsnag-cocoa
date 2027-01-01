@@ -211,17 +211,40 @@ static BOOL BSGBreadcrumbNameHasDigits(NSString *name, NSUInteger start, NSUInte
     return YES;
 }
 
-/// "<generation>-<number>.overflow", as BSGBreadcrumbOverflowName() writes.
-static BOOL BSGBreadcrumbIsOverflowName(NSString *name) {
-    NSString *suffix = [@"." stringByAppendingString:BSGBreadcrumbOverflowExtension];
-    if (name.length < 10 + suffix.length || ![name hasSuffix:suffix] || [name characterAtIndex:8] != '-') {
+/// Whether `length` characters of `name` from `start` are ASCII letters or digits.
+static BOOL BSGBreadcrumbNameHasAlphanumerics(NSString *name, NSUInteger start, NSUInteger length) {
+    if (start + length > name.length) {
         return NO;
     }
-    for (NSUInteger i = 0; i < 8; i++) {
+    for (NSUInteger i = start; i < start + length; i++) {
+        const unichar c = [name characterAtIndex:i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+/// Whether `length` characters of `name` from `start` are lowercase hexadecimal digits.
+static BOOL BSGBreadcrumbNameHasHexDigits(NSString *name, NSUInteger start, NSUInteger length) {
+    if (start + length > name.length) {
+        return NO;
+    }
+    for (NSUInteger i = start; i < start + length; i++) {
         const unichar c = [name characterAtIndex:i];
         if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
             return NO;
         }
+    }
+    return YES;
+}
+
+/// "<generation>-<number>.overflow", as BSGBreadcrumbOverflowName() writes.
+static BOOL BSGBreadcrumbIsOverflowName(NSString *name) {
+    NSString *suffix = [@"." stringByAppendingString:BSGBreadcrumbOverflowExtension];
+    if (name.length < 10 + suffix.length || ![name hasSuffix:suffix] || [name characterAtIndex:8] != '-' ||
+        !BSGBreadcrumbNameHasHexDigits(name, 0, 8)) {
+        return NO;
     }
     return BSGBreadcrumbNameHasDigits(name, 9, name.length - 9 - suffix.length);
 }
@@ -231,9 +254,22 @@ static BOOL BSGBreadcrumbIsLegacyName(NSString *name) {
     return [name hasSuffix:@".json"] && BSGBreadcrumbNameHasDigits(name, 0, name.length - 5);
 }
 
-/// A partially written file of an earlier version of the SDK, which wrote atomically: ".dat.nosync43c9.RZFc3z".
+/// A partially written file of an earlier version of the SDK, which wrote "<number>.json" atomically. Foundation names
+/// the temporary file ".dat.nosync43c9.RZFc3z" on older OS versions and "5.json.sb-ae4f5909-uk5Fse" on newer ones.
 static BOOL BSGBreadcrumbIsLegacyTemporaryName(NSString *name) {
-    return [name hasPrefix:@".dat.nosync"];
+    // ".dat.nosync" + 4 hex + "." + 6 alphanumerics
+    if (name.length == 22 && [name hasPrefix:@".dat.nosync"]) {
+        return (BSGBreadcrumbNameHasHexDigits(name, 11, 4) && [name characterAtIndex:15] == '.' &&
+                BSGBreadcrumbNameHasAlphanumerics(name, 16, 6));
+    }
+    // "<number>.json" + ".sb-" + 8 hex + "-" + 6 alphanumerics
+    const NSRange marker = [name rangeOfString:@".json.sb-"];
+    if (marker.location == NSNotFound || name.length != NSMaxRange(marker) + 15) {
+        return NO;
+    }
+    const NSUInteger start = NSMaxRange(marker);
+    return (BSGBreadcrumbNameHasDigits(name, 0, marker.location) && BSGBreadcrumbNameHasHexDigits(name, start, 8) &&
+            [name characterAtIndex:start + 8] == '-' && BSGBreadcrumbNameHasAlphanumerics(name, start + 9, 6));
 }
 
 /// Writes a large breadcrumb's JSON to its own file. Not with NSData, which would also fsync() it (see the crash safety
@@ -756,16 +792,17 @@ static __weak BugsnagBreadcrumbs *g_openStore;
     self.lastWriteFailed = !success;
 }
 
-/// The JSON of the breadcrumbs in the store, oldest first. Must be called under the store's lock (self).
+/// The JSON of the breadcrumbs in the store, oldest first, or nil if the store is not open or has never been
+/// initialised (no launch with this version of the SDK has reset it). Must be called under the store's lock (self).
 /// Each record is referred to only by the array, so that -cachedBreadcrumbs can release it once it has been parsed.
-- (NSMutableArray<NSData *> *)storedRecords {
+- (nullable NSMutableArray<NSData *> *)storedRecords {
     if (self.storeState != BSGBreadcrumbStoreStateOpen) {
-        return [NSMutableArray array];
+        return nil;
     }
     const int fd = self.fd;
     struct bsg_breadcrumb_store_header header;
     if (!BSGBreadcrumbStoreReadHeader(fd, &header)) {
-        return [NSMutableArray array];
+        return nil;
     }
     // The file may have been written with a different maxBreadcrumbs, so its own slot count is used
     const uint32_t slotCount = header.slotCount;
@@ -822,9 +859,10 @@ static __weak BugsnagBreadcrumbs *g_openStore;
     NSMutableArray<NSData *> *records;
     @synchronized (self) {
         records = [self storedRecords];
-        if (!records.count) {
-            // The previous launch may have been made by an earlier version of the SDK. (If the store has breadcrumbs,
-            // any legacy files are older: left by a launch killed before -removeAllBreadcrumbs could delete them.)
+        if (!records) {
+            // The previous launch may have been made by an earlier version of the SDK. Once a launch has initialised
+            // the store, even if it then added no breadcrumbs, any legacy files are older than it: left by a launch
+            // killed before -removeAllBreadcrumbs could delete them.
             records = [self legacyBreadcrumbFileContents];
         }
     }
