@@ -211,6 +211,21 @@ Then('the event has a critical thermal state breadcrumb') do
   raise("No thermal breadcrumb present in: #{breadcrumbs}") unless found
 end
 
+# Checks that the newest breadcrumb named "<prefix> <number>" is at least the number recorded by the
+# fixture, i.e. that no breadcrumb the app had finished leaving is missing from the event.
+Then('the event contains the last {string} breadcrumb recorded in {string}') do |prefix, key_path|
+  event = Maze::Server.errors.current[:body]['events'].first
+  recorded = Maze::Helper.read_key_path(event, key_path)
+  Maze.check.not_nil(recorded, "#{key_path} is missing from the event")
+  numbers = event['breadcrumbs'].filter_map do |crumb|
+    match = /\A#{Regexp.escape(prefix)} (\d+)\z/.match(crumb['name'])
+    match[1].to_i if match
+  end
+  Maze.check.true(!numbers.empty?, "No \"#{prefix}\" breadcrumbs in the event")
+  Maze.check.operator(numbers.last, :>=, recorded,
+                      "The last \"#{prefix}\" breadcrumb is #{numbers.last} but #{recorded} had been left")
+end
+
 def backup_expected_excluded_value(setting)
   # config.fileBackupSupport=true means excludeFromBackup=0, false/default means 1.
   setting == 'true' ? 0 : 1

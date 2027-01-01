@@ -39,12 +39,14 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSArray<BugsnagBreadcrumb *> *)breadcrumbsBeforeDate:(NSDate *)date;
 
 /**
- * The breadcrumb stored on disk.
+ * The breadcrumbs persisted on disk, oldest first: at most maxBreadcrumbs.
+ *
+ * Until -removeAllBreadcrumbs is called, these are the breadcrumbs from the previous launch.
  */
 - (NSArray<BugsnagBreadcrumb *> *)cachedBreadcrumbs;
 
 /**
- * Removes breadcrumbs from disk.
+ * Removes breadcrumbs from memory and from disk.
  */
 - (void)removeAllBreadcrumbs;
 
